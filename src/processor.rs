@@ -21,12 +21,17 @@
 //! orders (`ADVANCED_ORDER_FEE_LAMPORTS`, charged to the batch's trader). The
 //! vault keeps the rent-exempt minimum for a data-less account; everything
 //! above it goes to the market as the fee.
+//!
+//! `Fund` and `PlaceLevels` may also send Manifest's permissionless `Expand`
+//! (unsigned, paid by the creator or caller) so the market has free blocks
+//! for the seat and the orders: otherwise Manifest would charge the vault.
 
 use borsh::BorshDeserialize;
 use manifest::{
     program::{
         batch_update::PlaceOrderParams, batch_update_instruction, claim_seat_instruction,
-        deposit_instruction, invoke, invoke_signed,
+        deposit_instruction, expand_market_instruction, get_dynamic_account, invoke,
+        invoke_signed,
     },
     quantities::{BaseAtoms, QuoteAtomsPerBaseAtom, WrapperU64},
     state::{
@@ -67,6 +72,10 @@ use crate::{
 /// Most levels one `PlaceLevels` call places. Bounded by compute; benchmark
 /// before raising.
 pub const MAX_LEVELS_PER_PLACE: u8 = 25;
+
+/// Free blocks Manifest's BatchUpdate keeps in reserve (it replenishes the
+/// free list toward this many after placing, charging the trader).
+const MANIFEST_FREE_BLOCK_RESERVE: u32 = 5;
 
 // SPL Token account and mint layouts.
 const TOKEN_ACCOUNT_LEN: usize = 165;
@@ -354,6 +363,38 @@ fn vault_token_balance(
     Ok(u64::from_le_bytes(data[64..72].try_into().unwrap()))
 }
 
+/// Grows the market so it has at least `needed` free blocks, paid by `payer`.
+///
+/// Manifest expands a market at the trader's expense when it has no free
+/// block, and the trader here is the vault, which only ever holds its
+/// rent-exempt minimum. Anyone can use up a market's free blocks (with their
+/// own orders), so the lock tops them up itself with a permissionless,
+/// unsigned `Expand` paid by the caller, rather than relying on clients.
+///
+/// Manifest's `Expand` takes the number of free blocks the market should
+/// have (not how many to add) and adds only the shortfall; with enough free
+/// blocks already it does nothing. So the check is skipped here when no
+/// expansion is needed, and the target is passed through as is.
+fn ensure_free_blocks(
+    market: &AccountView,
+    payer: &AccountView,
+    system_program: &AccountView,
+    needed: u32,
+) -> ProgramResult {
+    let short: bool = {
+        let data = market.try_borrow()?;
+        get_dynamic_account::<MarketFixed>(&data)
+            .free_blocks_short_of_n(needed)
+            .is_some_and(|missing| missing > 0)
+    };
+    if !short {
+        return Ok(());
+    }
+    let mut expand = expand_market_instruction(market.pubkey(), payer.pubkey());
+    expand.data.extend_from_slice(&needed.to_le_bytes());
+    invoke(&expand, &[payer, market, system_program])
+}
+
 /// Marks the lock READY once every level is written and the ladder is sound.
 fn finish_writing_if_complete(
     lock: &AccountView,
@@ -601,6 +642,8 @@ pub fn process_fund(program_id: &Pubkey, accounts: &[AccountView]) -> ProgramRes
     let lock_key: Pubkey = *lock.pubkey();
     let signer_seeds: &[&[&[u8]]] = &[&[b"vault", lock_key.as_ref(), &vault_bump]];
 
+    // The seat takes one block; the creator pays to grow the market if needed.
+    ensure_free_blocks(market, creator, system_program, 2)?;
     invoke_signed(
         &claim_seat_instruction(&header.market, &header.vault),
         &[vault, market, system_program],
@@ -728,6 +771,17 @@ pub fn process_place_levels(
             &[payer, vault, system_program],
         )?;
     }
+
+    // One block per order placed, plus Manifest's spare reserve: after a
+    // batch, BatchUpdate tops the free list back up toward five blocks at the
+    // trader's expense. The payer grows the market up front so the vault
+    // never has to.
+    ensure_free_blocks(
+        market,
+        payer,
+        system_program,
+        params.count as u32 + MANIFEST_FREE_BLOCK_RESERVE,
+    )?;
 
     let vault_bump: [u8; 1] = [header.vault_bump];
     let lock_key: Pubkey = *lock.pubkey();

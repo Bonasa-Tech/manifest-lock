@@ -770,3 +770,343 @@ async fn prefunded_lock_address_still_creates() {
     let account = env.ctx.banks_client.get_account(lock).await.unwrap().unwrap();
     assert_eq!(account.owner, manifest_lock::ID);
 }
+
+// ---- Randomized property tests ---------------------------------------------
+//
+// Deterministic (seeded) so any failure reproduces. Raise ROUNDS locally to
+// search harder: `LOCK_FUZZ_ROUNDS=200 cargo test-sbf ...`.
+
+use hypertree::HyperTreeValueIteratorTrait;
+use manifest::{
+    program::get_dynamic_value_or,
+    quantities::{QuoteAtomsPerBaseAtom, WrapperU64},
+    state::{MarketValue, RestingOrder},
+};
+
+/// xorshift64*: tiny, dependency-free and good enough for test inputs.
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    /// Uniform in [lo, hi].
+    fn range(&mut self, lo: u64, hi: u64) -> u64 {
+        lo + self.next() % (hi - lo + 1)
+    }
+    fn chance(&mut self, percent: u64) -> bool {
+        self.range(1, 100) <= percent
+    }
+}
+
+fn rounds(default: u64) -> u64 {
+    std::env::var("LOCK_FUZZ_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+async fn load_market(ctx: &mut ProgramTestContext, market: &Pubkey) -> MarketValue {
+    let account = ctx.banks_client.get_account(*market).await.unwrap().unwrap();
+    get_dynamic_value_or(account.data.as_slice()).unwrap()
+}
+
+/// The vault's resting orders: (is_bid, base atoms, price, reverse spread).
+fn vault_orders(market: &MarketValue, vault: &Pubkey) -> Vec<(bool, u64, QuoteAtomsPerBaseAtom, u16)> {
+    let index = market.get_trader_index(vault);
+    let mut out = vec![];
+    for (is_bid, side) in [(true, market.get_bids()), (false, market.get_asks())] {
+        for (_, order) in side.iter::<RestingOrder>() {
+            if order.get_trader_index() == index {
+                out.push((is_bid, order.get_num_base_atoms().as_u64(), order.get_price(), order.get_reverse_spread()));
+            }
+        }
+    }
+    out.sort_by(|a, b| (a.0, a.1, a.2).partial_cmp(&(b.0, b.1, b.2)).unwrap());
+    out
+}
+
+/// A random, valid ladder: asks priced 1.000..9.999 and bids 0.100..0.999
+/// (mantissa × 10^-3), so bids are always below asks.
+fn random_ladder(rng: &mut Rng) -> Vec<LevelParams> {
+    let n_asks = rng.range(0, 60) as u16;
+    let n_bids = rng.range(if n_asks == 0 { 1 } else { 0 }, 12) as u16;
+    let mut levels = vec![];
+    for _ in 0..n_asks {
+        levels.push(LevelParams {
+            base_atoms: rng.range(1, 1_000_000_000),
+            price_mantissa: rng.range(1_000, 9_999) as u32,
+            price_exponent: -3,
+            is_bid: false,
+        });
+    }
+    for _ in 0..n_bids {
+        levels.push(LevelParams {
+            base_atoms: rng.range(1, 1_000_000),
+            price_mantissa: rng.range(100, 999) as u32,
+            price_exponent: -3,
+            is_bid: true,
+        });
+    }
+    // Shuffle so asks and bids interleave in storage.
+    for i in (1..levels.len()).rev() {
+        let j = rng.range(0, i as u64) as usize;
+        levels.swap(i, j);
+    }
+    levels
+}
+
+/// Random ladders, random spreads, random surplus funding and random
+/// placement batch sizes. Every lock must seal with exactly its stored levels
+/// resting on the book as reverse orders owned by the vault, and every atom
+/// it was funded with must stay in the vault's seat.
+#[tokio::test]
+async fn fuzz_random_ladders_place_exactly_the_stored_levels() {
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    for round in 0..rounds(12) {
+        let mut env = setup().await;
+        let levels = random_ladder(&mut rng);
+        let spread = rng.range(100, 10_000) as u32;
+        let creator = env.creator.pubkey();
+        let lock_id = round;
+        let (lock, _) = get_lock_address(&env.market, &creator, lock_id);
+        let (vault, _) = get_vault_address(&lock);
+
+        // Create (random first chunk), then write the rest in random chunks.
+        let first = (rng.range(0, levels.len().min(20) as u64) as usize).min(levels.len());
+        send(
+            &mut env.ctx,
+            &[create_lock_instruction(
+                &creator,
+                &env.market,
+                CreateLockParams {
+                    lock_id,
+                    spread,
+                    num_levels: levels.len() as u16,
+                    levels: levels[..first].to_vec(),
+                },
+            )],
+            &[],
+        )
+        .await
+        .unwrap();
+        let mut written = first;
+        while written < levels.len() {
+            let n = rng.range(1, 20).min((levels.len() - written) as u64) as usize;
+            send(
+                &mut env.ctx,
+                &[write_levels_instruction(
+                    &creator,
+                    &lock,
+                    WriteLevelsParams { start: written as u16, levels: levels[written..written + n].to_vec() },
+                )],
+                &[],
+            )
+            .await
+            .unwrap();
+            written += n;
+        }
+        assert_eq!(header(&mut env.ctx, &lock).await.status, status::READY, "round {round}");
+
+        let base_needed: u64 = levels.iter().filter(|l| !l.is_bid).map(|l| l.base_atoms).sum();
+        // Fund with a random surplus on top of what the ladder needs.
+        let base = base_needed + rng.range(0, 1_000);
+        let quote = quote_needed(&levels) + rng.range(0, 1_000);
+        let (result, _, _) = fund(&mut env, &lock, &vault, base, quote).await;
+        result.unwrap();
+        let h = header(&mut env.ctx, &lock).await;
+        assert_eq!((h.status, h.base_locked), (status::LOCKED, base), "round {round}");
+
+        // Place in random batch sizes until sealed.
+        loop {
+            let h = header(&mut env.ctx, &lock).await;
+            if h.status == status::SEALED {
+                break;
+            }
+            let remaining = (h.num_levels - h.levels_placed) as u64;
+            let count = rng.range(1, remaining.min(25)) as u8;
+            send(
+                &mut env.ctx,
+                &[place_levels_instruction(&lock, &env.market, &env.creator.pubkey(), count)],
+                &[&env.creator],
+            )
+            .await
+            .unwrap();
+        }
+
+        // The book holds exactly the stored levels, as reverse orders with
+        // the lock's spread, all owned by the vault.
+        let market = load_market(&mut env.ctx, &env.market).await;
+        let mut expected: Vec<_> = levels
+            .iter()
+            .map(|l| {
+                (
+                    l.is_bid,
+                    l.base_atoms,
+                    QuoteAtomsPerBaseAtom::try_from_mantissa_and_exponent(l.price_mantissa, l.price_exponent).unwrap(),
+                    spread as u16,
+                )
+            })
+            .collect();
+        expected.sort_by(|a, b| (a.0, a.1, a.2).partial_cmp(&(b.0, b.1, b.2)).unwrap());
+        assert_eq!(vault_orders(&market, &vault), expected, "round {round}: book != stored ladder");
+
+        // Funds: what isn't resting in asks stays withdrawable-in-seat (and
+        // can never be withdrawn, since the vault never signs a withdraw).
+        let (free_base, _) = market.get_trader_balance(&vault);
+        assert_eq!(free_base.as_u64(), base - base_needed, "round {round}: base accounting");
+    }
+}
+
+/// An attacker throws random and mutated instructions at the lock program
+/// around a sealed lock. Nothing about the lock, the vault's seat, its orders
+/// or the market's token vaults may change.
+#[tokio::test]
+async fn fuzz_attacker_instructions_change_nothing() {
+    let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+    let mut env = setup().await;
+    let mut levels = asks(10, 1_000_000);
+    levels.extend(bids(3, 1_000_000));
+    let (lock, vault, vault_base, vault_quote) = create_and_fund(&mut env, 1, levels).await;
+    send(&mut env.ctx, &[place_levels_instruction(&lock, &env.market, &env.creator.pubkey(), 13)], &[&env.creator])
+        .await
+        .unwrap();
+
+    // A funded attacker, distinct from the creator.
+    let attacker = Keypair::new();
+    let payer = env.ctx.payer.pubkey();
+    send(
+        &mut env.ctx,
+        &[solana_system_interface::instruction::transfer(&payer, &attacker.pubkey(), 10_000_000_000)],
+        &[],
+    )
+    .await
+    .unwrap();
+
+    let (market_base_vault, _) = manifest::validation::get_vault_address(&env.market, &env.base_mint);
+    let (market_quote_vault, _) = manifest::validation::get_vault_address(&env.market, &env.quote_mint);
+    let pool = [
+        lock,
+        vault,
+        env.market,
+        env.base_mint,
+        env.quote_mint,
+        vault_base,
+        vault_quote,
+        market_base_vault,
+        market_quote_vault,
+        spl_token::ID,
+        solana_system_interface::program::ID,
+        manifest::ID,
+        manifest_lock::ID,
+        attacker.pubkey(),
+        env.creator.pubkey(),
+    ];
+
+    let snapshot = |m: &MarketValue| (vault_orders(m, &vault), m.get_trader_balance(&vault));
+    let lock_before = env.ctx.banks_client.get_account(lock).await.unwrap().unwrap().data;
+    let market_before = snapshot(&load_market(&mut env.ctx, &env.market).await);
+    let vaults_before = (
+        token_balance(&mut env.ctx, &market_base_vault).await,
+        token_balance(&mut env.ctx, &market_quote_vault).await,
+    );
+
+    let well_formed = |rng: &mut Rng| -> Instruction {
+        let a = attacker.pubkey();
+        match rng.range(0, 4) {
+            0 => place_levels_instruction(&lock, &env.market, &a, rng.range(0, 30) as u8),
+            1 => fund_instruction(
+                &a,
+                &lock,
+                &env.market,
+                &env.base_mint,
+                &env.quote_mint,
+                &vault_base,
+                &vault_quote,
+                &spl_token::ID,
+                &spl_token::ID,
+            ),
+            2 => write_levels_instruction(&a, &lock, WriteLevelsParams { start: 0, levels: asks(1, 1) }),
+            3 => create_lock_instruction(
+                &a,
+                &env.market,
+                CreateLockParams { lock_id: rng.next(), spread: 1_000, num_levels: 1, levels: asks(1, 1) },
+            ),
+            _ => {
+                // A Manifest Withdraw naming the vault, unsigned.
+                let mut data = vec![3u8];
+                data.extend_from_slice(&1u64.to_le_bytes());
+                data.push(0);
+                Instruction {
+                    program_id: manifest::ID,
+                    accounts: vec![
+                        AccountMeta::new(vault, false),
+                        AccountMeta::new(env.market, false),
+                        AccountMeta::new(vault_base, false),
+                        AccountMeta::new(market_base_vault, false),
+                        AccountMeta::new_readonly(spl_token::ID, false),
+                        AccountMeta::new_readonly(env.base_mint, false),
+                    ],
+                    data,
+                }
+            }
+        }
+    };
+
+    let mut landed = 0;
+    let attempts = rounds(300);
+    for _ in 0..attempts {
+        let ix = if rng.chance(50) {
+            // Well-formed, then maybe mutated: swap an account, flip a byte.
+            let mut ix = well_formed(&mut rng);
+            if !ix.accounts.is_empty() && rng.chance(50) {
+                let i = rng.range(0, ix.accounts.len() as u64 - 1) as usize;
+                ix.accounts[i].pubkey = pool[rng.range(0, pool.len() as u64 - 1) as usize];
+                ix.accounts[i].is_signer = ix.accounts[i].pubkey == attacker.pubkey();
+            }
+            if !ix.data.is_empty() && rng.chance(30) {
+                let i = rng.range(0, ix.data.len() as u64 - 1) as usize;
+                ix.data[i] = rng.next() as u8;
+            }
+            ix
+        } else {
+            // Pure garbage: random tag, data and accounts.
+            let mut data = vec![if rng.chance(70) { rng.range(0, 4) as u8 } else { rng.next() as u8 }];
+            for _ in 0..rng.range(0, 64) {
+                data.push(rng.next() as u8);
+            }
+            let accounts = (0..rng.range(0, 14))
+                .map(|_| {
+                    let key = pool[rng.range(0, pool.len() as u64 - 1) as usize];
+                    let signer = key == attacker.pubkey();
+                    if rng.chance(50) { AccountMeta::new(key, signer) } else { AccountMeta::new_readonly(key, signer) }
+                })
+                .collect();
+            Instruction { program_id: manifest_lock::ID, accounts, data }
+        };
+        // Only the attacker signs (and pays).
+        if ix.accounts.iter().any(|m| m.is_signer && m.pubkey != attacker.pubkey()) {
+            continue;
+        }
+        let blockhash = env.ctx.banks_client.get_latest_blockhash().await.unwrap();
+        let tx = Transaction::new_signed_with_payer(&[ix], Some(&attacker.pubkey()), &[&attacker], blockhash);
+        if env.ctx.banks_client.process_transaction(tx).await.is_ok() {
+            landed += 1;
+        }
+    }
+
+    // Some attacker transactions may land (e.g. creating their own lock);
+    // none may touch ours.
+    let lock_after = env.ctx.banks_client.get_account(lock).await.unwrap().unwrap().data;
+    assert_eq!(lock_after, lock_before, "lock account changed");
+    let market_after = snapshot(&load_market(&mut env.ctx, &env.market).await);
+    assert_eq!(market_after, market_before, "vault orders or seat balance changed");
+    assert_eq!(
+        (
+            token_balance(&mut env.ctx, &market_base_vault).await,
+            token_balance(&mut env.ctx, &market_quote_vault).await,
+        ),
+        vaults_before,
+        "market token vaults changed"
+    );
+    println!("attacker transactions: {attempts}, landed: {landed}");
+}

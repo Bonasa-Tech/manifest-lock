@@ -40,6 +40,13 @@ rent-exempt minimum for a data-less account on the first call. That is a
 transfer *into* the vault, signed by the payer; the vault ends every call
 holding exactly its rent-exempt minimum.
 
+**Market space.** Manifest grows a market at the trader's expense when it
+runs out of free blocks, and after each batch it tops the free list back up
+toward five spare blocks. The vault can't pay for that, so `Fund` (paid by
+the creator) and `PlaceLevels` (paid by its payer) first send Manifest's
+permissionless `Expand` when the market is short. Clients don't need to
+pre-expand, and someone using up a market's free blocks can't stall a lock.
+
 **Residual trust:** the Manifest program's upgrade authority could change
 Manifest itself, as for every Manifest market. Until this program is
 deployed `--final`, its own upgrade authority (the Manifest multisig) could too.

@@ -32,7 +32,7 @@ pub enum LockInstruction {
     /// 1. `[writable]` lock
     WriteLevels = 1,
     /// Accounts:
-    /// 0. `[signer]` creator
+    /// 0. `[writable, signer]` creator (pays to grow the market if needed)
     /// 1. `[writable]` lock
     /// 2. `[writable]` vault
     /// 3. `[writable]` market
@@ -54,7 +54,8 @@ pub enum LockInstruction {
     /// 3. `[]` system program
     /// 4. `[]` Manifest program
     /// 5. `[writable, signer]` payer: covers Manifest's reverse-order fee
-    ///    (and the vault's rent-exempt minimum on the first call)
+    ///    (and the vault's rent-exempt minimum on the first call), and grows
+    ///    the market if it lacks free blocks for the orders
     PlaceLevels = 3,
 }
 
@@ -174,7 +175,7 @@ pub fn fund_instruction(
     Instruction {
         program_id: crate::ID,
         accounts: vec![
-            AccountMeta::new_readonly(*creator, true),
+            AccountMeta::new(*creator, true),
             AccountMeta::new(*lock, false),
             AccountMeta::new(vault, false),
             AccountMeta::new(*market, false),

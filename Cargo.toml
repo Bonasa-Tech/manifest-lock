@@ -48,6 +48,7 @@ solana-transaction = "=4.1.4"
 solana-instruction = "=3.4.0"
 solana-compute-budget-interface = "=3.0.0"
 tokio = "1.28.0"
+hypertree = { git = "https://github.com/Bonasa-Tech/manifest", rev = "07398e36904f222f971726c8c9e9b565d4c340c7" }
 
 # Same release settings as Manifest itself.
 [profile.release]
