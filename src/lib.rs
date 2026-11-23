@@ -29,8 +29,7 @@ security_txt! {
     auditors: ""
 }
 
-// PLACEHOLDER: replace with the deploy keypair's address before deploying.
-declare_id!("7AM4EgDgwa2qjaX9NVrWVVrXcB7UCxNuQXKh8THHQdpH");
+declare_id!("mLCzffjGP4UsUKEhfHND16dZUdJLwZv3LWAR55SwU6D");
 
 #[cfg(not(feature = "no-entrypoint"))]
 pinocchio::program_entrypoint!(process_instruction);

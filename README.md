@@ -12,8 +12,8 @@ stables like PYUSD can be the quote), any share of supply, up to 128 levels of a
 quote "floor"), with a reverse spread from 0.1% to 10%. A market can carry any
 number of locks.
 
-Program id: `7AM4EgDgwa2qjaX9NVrWVVrXcB7UCxNuQXKh8THHQdpH` (placeholder until
-deploy).
+Program id: `mLCzffjGP4UsUKEhfHND16dZUdJLwZv3LWAR55SwU6D` (mainnet; upgradeable during
+review, then handed to the Manifest multisig).
 
 ## The guarantee
 
