@@ -1,0 +1,4 @@
+# Host toolchain for cargo check / clippy / native unit tests. On-chain
+# builds use the Rust bundled with Solana platform-tools (see README).
+[toolchain]
+channel = "1.93.0"

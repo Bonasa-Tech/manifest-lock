@@ -1,0 +1,30 @@
+use pinocchio::error::ProgramError;
+
+/// Custom errors, returned as `ProgramError::Custom(code)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum LockError {
+    InvalidSpread = 0,
+    InvalidLevelCount = 1,
+    InvalidLevel = 2,
+    CrossedLadder = 3,
+    InvalidStatus = 4,
+    InvalidWriteRange = 5,
+    NotCreator = 6,
+    InvalidMarket = 7,
+    InvalidMint = 8,
+    InvalidTokenAccount = 9,
+    Underfunded = 10,
+    InvalidCount = 11,
+    InvalidLockAccount = 12,
+    InvalidVault = 13,
+    NumericalOverflow = 14,
+    /// A Token-2022 extension that would break the lock or the market.
+    MintExtensionNotAllowed = 15,
+}
+
+impl From<LockError> for ProgramError {
+    fn from(e: LockError) -> Self {
+        ProgramError::Custom(e as u32)
+    }
+}
