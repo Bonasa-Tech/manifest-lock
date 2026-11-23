@@ -1,0 +1,54 @@
+[package]
+name = "manifest-lock"
+version = "0.1.0"
+edition = "2021"
+description = "Permanently locked liquidity ladders on Manifest"
+license = "GPL-3.0-only"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "lib"]
+name = "manifest_lock"
+
+[features]
+no-entrypoint = []
+cpi = ["no-entrypoint"]
+default = []
+test-sbf = []
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }
+
+[dependencies]
+# Manifest's own instruction builders and types, pinned to one commit so the
+# program never changes underneath a review. Bump deliberately.
+manifest-dex = { git = "https://github.com/Bonasa-Tech/manifest", rev = "07398e36904f222f971726c8c9e9b565d4c340c7", features = ["no-entrypoint"] }
+spl-token = { version = "9.0.0", features = ["no-entrypoint"] }
+solana-program = "=4.0.0"
+solana-system-interface = { version = "=3.2.0", features = ["bincode"] }
+borsh = "=0.10"
+bytemuck = "1.7.2"
+pinocchio = { version = "0.10.2", features = ["cpi"] }
+solana-security-txt = "=1.1.2"
+static_assertions = "=1.1.0"
+
+[dev-dependencies]
+solana-program-test = { version = "=4.2.2", features = ["agave-unstable-api"] }
+solana-account = "=4.3.1"
+solana-keypair = "=3.1.2"
+solana-signer = "=3.0.1"
+solana-transaction = "=4.1.4"
+solana-instruction = "=3.4.0"
+solana-compute-budget-interface = "=3.0.0"
+tokio = "1.28.0"
+
+# Same release settings as Manifest itself.
+[profile.release]
+codegen-units = 1
+lto = "fat"
+overflow-checks = true
+
+[profile.release.build-override]
+codegen-units = 1
+incremental = false
+opt-level = 3

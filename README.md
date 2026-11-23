@@ -1,0 +1,158 @@
+# Manifest Lock
+
+Permanently locked liquidity on Manifest. A lock owns a Manifest seat through a
+PDA, deposits tokens into it, and places them as `Reverse` orders. Nothing can
+ever withdraw or cancel them: the program has no instruction that does, and
+nobody else can sign for the PDA.
+
+Launchbook uses it for every launch (for memecoins, 99% of supply as 100 asks),
+but the program itself is general. A lock can hold any classic SPL token pair,
+any share of supply, up to 128 levels of any size, asks and/or bids (a locked
+quote "floor"), with a reverse spread from 0.1% to 10%. A market can carry any
+number of locks.
+
+Program id: `7AM4EgDgwa2qjaX9NVrWVVrXcB7UCxNuQXKh8THHQdpH` (placeholder until
+deploy).
+
+## The guarantee
+
+The vault PDA `["vault", lock]` is the Manifest trader. The program signs for
+it in exactly three places, all with Manifest's own instruction builders
+(`src/processor.rs`):
+
+| Manifest instruction | Where | Effect |
+|---|---|---|
+| `ClaimSeat` | `Fund` | the vault takes its seat |
+| `Deposit` | `Fund` | tokens move **into** the seat |
+| `BatchUpdate`, cancels always empty | `PlaceLevels` | stored levels are placed |
+
+There is no `Withdraw`, no cancel, no close and no authority change. The only
+other signed call is the system program's `create_account` for the lock
+account, signed with the lock seeds. Funds in a lock leave only by being traded
+against its orders.
+
+**Residual trust:** the Manifest program's upgrade authority could change
+Manifest itself, as for every Manifest market. Until this program is
+deployed `--final`, its own upgrade authority (the Manifest multisig) could too.
+Check the program's upgrade authority on chain.
+
+## Addresses
+
+| Account | Seeds (program = lock program) |
+|---|---|
+| lock | `["lock", market, creator, lock_id as u64 LE]` |
+| vault (Manifest trader, maker on every fill) | `["vault", lock]` |
+
+## Lifecycle
+
+| # | Instruction | Signer | Status after |
+|---|---|---|---|
+| 0 | `CreateLock { lock_id, spread, num_levels, levels }` | creator | WRITING, or READY if all levels were given |
+| 1 | `WriteLevels { start, levels }` (more levels, before funding) | creator | READY once all are written |
+| 2 | `Fund` (claim seat, deposit **all** of the vault's token balances) | creator | LOCKED |
+| 3 | `PlaceLevels { count ≤ 25 }` | **anyone** | SEALED after the last level |
+
+`Fund` refuses a ladder the vault can't pay for, and a ladder where any bid is
+priced at or above any ask. The base mint must be classic SPL Token. The quote
+mint must be too only if the ladder has bids: an asks-only lock never reads or
+deposits the quote side, so it can quote any token Manifest trades
+(Token-2022 included). Clients send the token transfer into the vault's
+token accounts and `Fund` in the same transaction.
+
+## Lock account layout
+
+All little-endian, `repr(C)`, readable with a byte cast. 248 byte header, then
+`num_levels` × 16 byte levels.
+
+| Offset | Field | Type |
+|---|---|---|
+| 0 | discriminant `6200244660972238220` | u64 |
+| 8 | version, status, bump, vault_bump, flags, padding×3 | u8 ×8 |
+| 16 | spread (1/100_000) | u32 |
+| 20 | num_levels, levels_written, levels_placed | u16 ×3 |
+| 26 | padding | 6 |
+| 32 | lock_id | u64 |
+| 40 | market, creator, vault, base_mint, quote_mint | Pubkey ×5 |
+| 200 | base_locked, quote_locked, base_supply | u64 ×3 |
+| 224 | created_slot, funded_slot, sealed_slot | u64 ×3 |
+
+Status: 0 WRITING, 1 READY, 2 LOCKED, 3 SEALED. Flags: bit 0 mint authority
+live at funding, bit 1 freeze authority live at funding.
+
+Level (16 bytes): `base_atoms u64, price_mantissa u32, price_exponent i8,
+is_bid u8, padding×2`.
+
+## Events
+
+`Program data:` lines from this program: 8 byte discriminator
+(`sha256("event:<Name>")[..8]`) then the struct.
+
+| Event | Discriminator | Fields |
+|---|---|---|
+| `LockCreated` | `[244,216,59,77,83,47,61,196]` | lock, market, creator, vault, lock_id u64, spread u32, num_levels u16 |
+| `LockFunded` | `[203,142,117,101,170,64,161,123]` | lock, market, vault, base_mint, quote_mint, base_locked u64, quote_locked u64, base_supply u64, flags u8 |
+| `LevelsPlaced` | `[12,151,138,211,243,28,229,197]` | lock, market, vault, from u16, count u16, levels_placed u16, sealed u8 |
+
+## For indexers
+
+- **Attribution:** a Manifest `FillLog` whose `maker` is the `vault` of a lock
+  account owned by this program is a locked-liquidity fill. `LockCreated`
+  gives you the lock→vault mapping, or derive it from the seeds.
+- **Locked share:** `base_locked / base_supply` from `LockFunded` (or the lock
+  account). Treat the vault as non-circulating when counting holders.
+- **Depth:** the ladder is fully described by the lock account's levels and
+  `levels_placed`. After a level fills, Manifest places the reverse order at
+  `price × (1 − spread)` (ask filled → bid) or `price ÷ (1 − spread)` (bid
+  filled → ask); `FillLog.maker_sequence_number` identifies the level. The
+  market account is the source of truth at any slot.
+
+## Repository layout
+
+| Path | What |
+|---|---|
+| `src/lib.rs` | entrypoint, program id, `security.txt` |
+| `src/processor.rs` | the four instructions; the guarantee is at the top |
+| `src/instruction.rs` | instruction tags, accounts, params and Rust builders |
+| `src/state.rs` | lock account layout, seeds, constants |
+| `src/events.rs`, `src/error.rs` | events and error codes |
+| `tests/lock.rs` | end-to-end tests in `solana-program-test` |
+| `tests/fixtures/` | `manifest.so`, dumped from mainnet (not committed) |
+| `scripts/fetch-manifest.sh` | dumps the live Manifest program for the tests |
+
+Manifest's crate is a git dependency pinned to one commit (`Cargo.toml`).
+
+## Build and test
+
+Run everything from the repository root. Two toolchains are involved:
+
+- **Host Rust 1.93** (`rust-toolchain.toml`; rustup installs it on first use)
+  for `cargo check`, `cargo clippy` and native unit tests.
+- **Solana platform-tools v1.57** (Agave 4.2.2's `cargo-build-sbf`) to compile
+  the on-chain program. It ships its own Rust and LLVM for the SBF target.
+
+```
+# 1. Host checks (no Solana tools needed)
+cargo clippy --tests          # compile + lint, tests included
+cargo test --lib              # native unit tests
+
+# 2. The Manifest binary the tests run against (read-only RPC, any solana CLI)
+scripts/fetch-manifest.sh     # -> tests/fixtures/manifest.so
+
+# 3. Compile the program for the chain
+cargo build-sbf --tools-version v1.57
+#   -> target/deploy/manifest_lock.so          the deployable program
+#   -> target/deploy/manifest_lock-keypair.json  throwaway, generated on first
+#      build; the real program keypair is made separately, outside the repo
+
+# 4. Build, then run the end-to-end tests: a local in-process bank loads
+#    manifest.so and manifest_lock.so, creates mints and markets, and runs
+#    every lock instruction plus the attacks it must refuse
+cargo test-sbf --tools-version v1.57
+```
+
+Always pass `--tools-version v1.57`: without it `cargo-build-sbf` can fall
+back to its built-in platform-tools (a different compiler), with only a
+warning.
+
+For a release, build verifiably (`solana-verify build`) so anyone can check
+the deployed bytecode matches this source.

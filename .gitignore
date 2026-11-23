@@ -1,0 +1,8 @@
+target
+**/*.rs.bk
+test-ledger
+# Program binaries: built (target/deploy) or dumped from mainnet
+# (scripts/fetch-manifest.sh), never committed.
+tests/fixtures/*.so
+# Program keypairs are secrets. Keep them outside the repo.
+*-keypair.json
