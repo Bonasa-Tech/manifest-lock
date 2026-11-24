@@ -1322,6 +1322,7 @@ async fn bid_crossing_a_resting_ask_offers_the_tokens_back() {
 #[tokio::test]
 async fn fuzz_ladders_against_an_opponent_leave_nothing_idle() {
     let mut rng = Rng(0xA076_1D64_78BD_642F);
+    let mut worst_remainder: u64 = 0;
     for round in 0..rounds(12) {
         let mut env = setup().await;
         let levels = random_ladder(&mut rng);
@@ -1357,6 +1358,9 @@ async fn fuzz_ladders_against_an_opponent_leave_nothing_idle() {
             }
             let remaining = (h.num_levels - h.levels_placed) as u64;
             let count = rng.range(1, remaining.min(25)) as u8;
+            let before = load_market(&mut env.ctx, &env.market).await;
+            let best_bid = before.get_bids().iter::<RestingOrder>().next().map(|(_, o)| o.get_price());
+            let best_ask = before.get_asks().iter::<RestingOrder>().next().map(|(_, o)| o.get_price());
             send(
                 &mut env.ctx,
                 &[place_levels_instruction(&lock, &env.market, &env.creator.pubkey(), count)],
@@ -1364,6 +1368,23 @@ async fn fuzz_ladders_against_an_opponent_leave_nothing_idle() {
             )
             .await
             .unwrap_or_else(|e| panic!("round {round}: placement failed: {e:?}"));
+            // Invariant after every call: idle intake stays at dust. Free
+            // balances may also hold not-yet-placed levels' funds and surplus.
+            let h2 = header(&mut env.ctx, &lock).await;
+            let unplaced = &levels[h2.levels_placed as usize..];
+            let unplaced_base: u64 = unplaced.iter().filter(|l| !l.is_bid).map(|l| l.base_atoms).sum();
+            let unplaced_quote: u64 = unplaced.iter().filter(|l| l.is_bid).map(|l| quote_needed(std::slice::from_ref(l))).sum();
+            let m = load_market(&mut env.ctx, &env.market).await;
+            let (fb, fq) = m.get_trader_balance(&vault);
+            let all_quote = quote_needed(&levels);
+            if fb.as_u64() > unplaced_base + 20 * levels.len() as u64 || fq.as_u64() > all_quote + 20 * levels.len() as u64 {
+                let batch = &levels[h.levels_placed as usize..h2.levels_placed as usize];
+                panic!(
+                    "round {round}: idle after placing {}..{} (asked {count}): free base {} (unplaced {unplaced_base}), free quote {} (all bid quote {all_quote})\nbest bid {:?} best ask {:?}\nbatch {:?}",
+                    h.levels_placed, h2.levels_placed, fb.as_u64(), fq.as_u64(), best_bid, best_ask,
+                    batch.iter().map(|l| (l.is_bid, l.base_atoms, l.price_mantissa, l.price_exponent)).collect::<Vec<_>>()
+                );
+            }
         }
 
         // Funding was exact for base, so any free base is idle intake; free
@@ -1385,11 +1406,53 @@ async fn fuzz_ladders_against_an_opponent_leave_nothing_idle() {
                 })
                 .sum(),
         );
+        // When someone sells to the lock below its bid price, the quote the
+        // bid saves is rested as more bid at that price, which can buy more
+        // and save again: a geometric remainder that the program stops after
+        // a few rounds. It stays locked, just off the book. Allow it up to 1%
+        // of the ladder's bid quote; real bugs (value left idle wholesale)
+        // are far larger.
+        let exact_bid_quote: u64 = levels
+            .iter()
+            .filter(|l| l.is_bid)
+            .map(|l| {
+                QuoteAtomsPerBaseAtom::try_from_mantissa_and_exponent(l.price_mantissa, l.price_exponent)
+                    .unwrap()
+                    .checked_quote_for_base(manifest::quantities::BaseAtoms::new(l.base_atoms), true)
+                    .unwrap()
+                    .as_u64()
+            })
+            .sum();
+        let remainder_allowance = exact_bid_quote / 100;
         assert!(free_base.as_u64() <= dust, "round {round}: idle base {}", free_base.as_u64());
+        let idle_quote = free_quote.as_u64().saturating_sub(quote_extra);
+        worst_remainder = worst_remainder.max(idle_quote);
         assert!(
-            free_quote.as_u64() <= quote_extra + dust,
-            "round {round}: idle quote {} (surplus {quote_extra})",
-            free_quote.as_u64()
+            idle_quote <= dust + remainder_allowance,
+            "round {round}: idle quote {idle_quote} beyond surplus (allowance {remainder_allowance} + dust {dust})"
         );
     }
+    println!("opponent fuzz: worst idle quote remainder {worst_remainder} atoms");
+}
+
+/// A level whose flip price would fall outside Manifest's reverse-order price
+/// range (here a bid at the top of the range, which would flip to an ask above
+/// it) is refused when the ladder is completed, not discovered at placement.
+#[tokio::test]
+async fn levels_that_cannot_flip_are_refused() {
+    let mut env = setup().await;
+    let creator = env.creator.pubkey();
+    let levels = vec![LevelParams { base_atoms: 1, price_mantissa: u32::MAX, price_exponent: 3, is_bid: true }];
+    let err = send(
+        &mut env.ctx,
+        &[create_lock_instruction(
+            &creator,
+            &env.market,
+            CreateLockParams { lock_id: 1, spread: SPREAD_1PCT, num_levels: 1, levels },
+        )],
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(custom_error(err), LockError::InvalidLevel as u32);
 }

@@ -76,7 +76,10 @@ pub const MAX_LEVELS_PER_PLACE: u8 = 25;
 
 /// Most levels one call places when some could fill against the book (each
 /// is placed and corrected on its own, which costs heap and compute).
-pub const MAX_LEVELS_PER_CAREFUL_PLACE: u8 = 5;
+pub const MAX_LEVELS_PER_CAREFUL_PLACE: u8 = 3;
+
+/// Rounds of "rest what a taker fill brought in at its flip price" per level.
+pub const MAX_FLIP_CORRECTIONS: u32 = 3;
 
 /// Slots after funding (~60s) during which only the creator may make the
 /// first placement.
@@ -439,16 +442,15 @@ fn batch_may_cross(market: &AccountView, batch: &[Level]) -> Result<bool, Progra
 /// p × (1 − spread), a bid at p as an ask at p ÷ (1 − spread). Rounded toward
 /// the vault (bids down, asks up) when precision has to be dropped. None if
 /// the result can't be expressed as a reverse order price.
-fn flip_price(level: &Level, spread: u32) -> Option<(u32, i8)> {
+fn flip_price(price_mantissa: u32, price_exponent: i8, is_bid: bool, spread: u32) -> Option<(u32, i8)> {
     const UNIT: u64 = 100_000;
     let s: u64 = spread as u64;
-    let is_bid: bool = level.is_bid == 1;
     let (mut mantissa, mut exponent): (u64, i32) = if is_bid {
-        let numerator: u64 = level.price_mantissa as u64 * UNIT;
+        let numerator: u64 = price_mantissa as u64 * UNIT;
         let denominator: u64 = UNIT - s;
-        (numerator.div_ceil(denominator), level.price_exponent as i32)
+        (numerator.div_ceil(denominator), price_exponent as i32)
     } else {
-        (level.price_mantissa as u64 * (UNIT - s), level.price_exponent as i32 - 5)
+        (price_mantissa as u64 * (UNIT - s), price_exponent as i32 - 5)
     };
     while mantissa > u32::MAX as u64 || exponent < QuoteAtomsPerBaseAtom::MIN_EXP as i32 {
         mantissa = if is_bid { mantissa.div_ceil(10) } else { mantissa / 10 };
@@ -533,7 +535,18 @@ fn finish_writing_if_complete(
     header: &mut LockHeader,
 ) -> ProgramResult {
     if header.levels_written == header.num_levels {
-        validate_ladder(&read_levels(lock, header)?)?;
+        let levels: Vec<Level> = read_levels(lock, header)?;
+        validate_ladder(&levels)?;
+        // Every level must be able to flip: if one fills as a taker when
+        // placed, PlaceLevels rests it at its flip price, which has to be a
+        // valid reverse order price (it isn't at the extremes of the range).
+        for level in &levels {
+            require(
+                flip_price(level.price_mantissa, level.price_exponent, level.is_bid == 1, header.spread)
+                    .is_some(),
+                LockError::InvalidLevel,
+            )?;
+        }
         header.status = status::READY;
     }
     Ok(())
@@ -919,41 +932,75 @@ pub fn process_place_levels(
             market,
             payer,
             system_program,
-            // Each level, a possible corrective order, and room for the
-            // reverse orders it takes against to flip.
-            3 * MAX_LEVELS_PER_CAREFUL_PLACE as u32 + MANIFEST_FREE_BLOCK_RESERVE,
+            // Each level, its corrective orders, and room for the reverse
+            // orders they take against to flip.
+            2 * (MAX_FLIP_CORRECTIONS + 1) * MAX_LEVELS_PER_CAREFUL_PLACE as u32
+                + MANIFEST_FREE_BLOCK_RESERVE,
         )?;
         // Each level costs up to two CPIs and their allocations on a heap
         // that is never freed, so this path does a few levels per call.
         let careful: &[Level] = &batch[..batch.len().min(MAX_LEVELS_PER_CAREFUL_PLACE as usize)];
         placed = careful.len() as u16;
         for level in careful {
-            let (base_before, quote_before) = vault_free(market, vault)?;
-            place.orders(vec![place.level_order(level)])?;
-            let (base_after, quote_after) = vault_free(market, vault)?;
-            let corrective: Option<PlaceOrderParams> = if level.is_bid == 1 {
-                // Bought base as a taker: offer it back at the flip price.
-                let bought: u64 = base_after.saturating_sub(base_before);
-                flip_price(level, header.spread)
-                    .filter(|_| bought > 0)
-                    .map(|(m, e)| place.reverse(bought, m, e, false))
-            } else {
-                // Sold as a taker: the proceeds become the floor.
-                let proceeds: u64 = quote_after.saturating_sub(quote_before);
-                match flip_price(level, header.spread) {
-                    Some((m, e)) if proceeds > 0 => {
-                        let price = QuoteAtomsPerBaseAtom::try_from_mantissa_and_exponent(m, e)
-                            .map_err(|_| LockError::InvalidLevel)?;
-                        let base: u64 = price
+            // Place the level, then rest whatever filled as a taker the way
+            // Manifest would have had the order been resting:
+            // - an ask's proceeds as a bid at its flip price (the floor);
+            // - a bid's purchase as an ask at its flip price, and any quote it
+            //   saved by buying below its price as more bid at that price.
+            // Those orders can fill as takers too (someone's order beyond the
+            // flip price), so this repeats, bounded per level; anything left
+            // after the cap is rounding-sized unless the book is deliberately
+            // stacked against it.
+            let mut queue: Vec<(u64, u32, i8, bool)> = vec![(
+                level.base_atoms,
+                level.price_mantissa,
+                level.price_exponent,
+                level.is_bid == 1,
+            )];
+            // First in, first out: a purchase is re-offered before any saved
+            // quote buys more.
+            let mut next: usize = 0;
+            while next < queue.len() && next <= MAX_FLIP_CORRECTIONS as usize {
+                let (size, mantissa, exponent, is_bid) = queue[next];
+                next += 1;
+                let price = QuoteAtomsPerBaseAtom::try_from_mantissa_and_exponent(mantissa, exponent)
+                    .map_err(|_| LockError::InvalidLevel)?;
+                let (base_before, quote_before) = vault_free(market, vault)?;
+                place.orders(vec![place.reverse(size, mantissa, exponent, is_bid)])?;
+                let (base_after, quote_after) = vault_free(market, vault)?;
+                let flip = flip_price(mantissa, exponent, is_bid, header.spread);
+                if is_bid {
+                    // Tokens bought as a taker: offer them back.
+                    let bought: u64 = base_after.saturating_sub(base_before);
+                    if let (Some((m, e)), true) = (flip, bought > 0) {
+                        queue.push((bought, m, e, false));
+                    }
+                    // Quote the bid didn't spend (it filled below its price):
+                    // more bid at the same price.
+                    let budget: u64 = price.checked_quote_for_base(BaseAtoms::new(size), true)?.as_u64();
+                    let debited: u64 = quote_before.saturating_sub(quote_after);
+                    let saved: u64 = budget.saturating_sub(debited);
+                    if saved > 0 {
+                        let more: u64 = price
+                            .checked_base_for_quote(QuoteAtoms::new(saved), false)?
+                            .as_u64();
+                        if more > 0 {
+                            queue.push((more, mantissa, exponent, true));
+                        }
+                    }
+                } else {
+                    // Sold as a taker: the proceeds become the floor.
+                    let proceeds: u64 = quote_after.saturating_sub(quote_before);
+                    if let (Some((m, e)), true) = (flip, proceeds > 0) {
+                        let base: u64 = QuoteAtomsPerBaseAtom::try_from_mantissa_and_exponent(m, e)
+                            .map_err(|_| LockError::InvalidLevel)?
                             .checked_base_for_quote(QuoteAtoms::new(proceeds), false)?
                             .as_u64();
-                        (base > 0).then(|| place.reverse(base, m, e, true))
+                        if base > 0 {
+                            queue.push((base, m, e, true));
+                        }
                     }
-                    _ => None,
                 }
-            };
-            if let Some(order) = corrective {
-                place.orders(vec![order])?;
             }
         }
     }
