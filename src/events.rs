@@ -65,6 +65,31 @@ impl Event for LevelsPlaced {
     const DISCRIMINATOR: [u8; 8] = [12, 151, 138, 211, 243, 28, 229, 197];
 }
 
+/// `Sweep` paid out quote the lock's bids didn't need.
+#[repr(C)]
+#[derive(Clone, Copy, Zeroable, Pod)]
+pub struct Swept {
+    pub lock: Pubkey,
+    pub market: Pubkey,
+    pub creator: Pubkey,
+    /// Base atoms outside the lock when swept: what its kept bids cover.
+    pub circulating: u64,
+    /// Base atoms the kept bids buy, best first (at least `circulating`
+    /// unless the lock's bids can't cover it, in which case none were cut).
+    pub covered: u64,
+    /// Quote atoms withdrawn from the seat (cancelled bids plus idle quote).
+    pub withdrawn: u64,
+    pub to_creator: u64,
+    pub to_fee_wallet: u64,
+    pub bids_cancelled: u16,
+    /// 1 if excess bids remain (call again).
+    pub more: u8,
+    pub _padding: [u8; 5],
+}
+impl Event for Swept {
+    const DISCRIMINATOR: [u8; 8] = [254, 138, 9, 198, 192, 61, 165, 135];
+}
+
 pub fn emit<E: Event>(event: &E) {
     let body: &[u8] = bytemuck::bytes_of(event);
     let mut data: Vec<u8> = Vec::with_capacity(8 + body.len());

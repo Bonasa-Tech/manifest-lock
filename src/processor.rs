@@ -2,19 +2,31 @@
 //!
 //! THE GUARANTEE, and how to check it: the vault PDA ["vault", lock] is the
 //! Manifest trader that owns every locked order and balance. Only this
-//! program can sign for it, and this file signs for it in exactly three
-//! places, all with instructions built by Manifest's own builders:
+//! program can sign for it, and this file signs for it in exactly these
+//! places, all with instructions built by Manifest's or the token program's
+//! own builders:
 //!
 //! - `claim_seat_instruction` (in `process_fund`)
 //! - `deposit_instruction` (in `process_fund`), funds moving INTO the seat
 //! - `batch_update_instruction` with an empty cancel list (in
 //!   `process_place_levels`), orders placed from stored levels only
+//! - in `process_sweep` only: `batch_update_instruction` with cancels and no
+//!   orders, `withdraw_instruction` for quote, and two `transfer_checked`s of
+//!   that quote, half to the creator and half to `FEE_WALLET`
 //!
-//! There is no `Withdraw`, no cancel, no close and no authority change, so
-//! nothing that reaches the seat can ever leave it except by trading against
-//! the locked orders. The only other signed CPIs are the system program's
-//! `create_account` (or `allocate` + `assign`, if someone pre-funded the
-//! address) for the lock account itself, signed with the lock seeds.
+//! `Sweep` cancels only the vault's bids that no holder could ever sell
+//! into: it keeps the vault's best bids until they cover every base atom
+//! outside the lock (the mint's supply less the lock's own free base and
+//! resting asks, so the fee wallet's share and every other holder count),
+//! and cancels only bids below that. Selling the whole circulating supply
+//! into the lock fills exactly the same bids at the same prices before and
+//! after a sweep. Asks are never cancelled, base is never withdrawn, and the
+//! quote can only go to those two accounts.
+//!
+//! There is no other withdrawal, cancel, close or authority change. The only
+//! other signed CPIs are the system program's `create_account` (or
+//! `allocate` + `assign`, if someone pre-funded the address) for the lock
+//! account itself, signed with the lock seeds.
 //!
 //! One unsigned CPI moves lamports INTO the vault: `PlaceLevels` tops it up
 //! from the caller so it can pay Manifest's flat fee for placing reverse
@@ -27,11 +39,13 @@
 //! for the seat and the orders: otherwise Manifest would charge the vault.
 
 use borsh::BorshDeserialize;
-use hypertree::HyperTreeValueIteratorTrait;
+use hypertree::{DataIndex, HyperTreeValueIteratorTrait};
 use manifest::{
     program::{
-        batch_update::PlaceOrderParams, batch_update_instruction, claim_seat_instruction,
-        deposit_instruction, expand_market_instruction, get_dynamic_account, invoke, invoke_signed,
+        batch_update::{CancelOrderParams, PlaceOrderParams},
+        batch_update_instruction, claim_seat_instruction, deposit_instruction,
+        expand_market_instruction, get_dynamic_account, invoke, invoke_signed,
+        withdraw_instruction,
     },
     quantities::{BaseAtoms, QuoteAtoms, QuoteAtomsPerBaseAtom, WrapperU64},
     state::{
@@ -58,13 +72,13 @@ use spl_token_2022_interface::{
 
 use crate::{
     error::LockError,
-    events::{emit, LevelsPlaced, LockCreated, LockFunded},
+    events::{emit, LevelsPlaced, LockCreated, LockFunded, Swept},
     instruction::{CreateLockParams, LevelParams, PlaceLevelsParams, WriteLevelsParams},
     lock_seeds,
     state::{
-        flags, lock_account_size, status, Level, LockHeader, LEVEL_SIZE, LOCK_DISCRIMINANT,
-        LOCK_HEADER_SIZE, LOCK_VERSION, MAX_LEVELS, MAX_REVERSE_PRICE_EXPONENT, MAX_SPREAD,
-        MIN_SPREAD,
+        flags, lock_account_size, status, Level, LockHeader, FEE_WALLET, LEVEL_SIZE,
+        LOCK_DISCRIMINANT, LOCK_HEADER_SIZE, LOCK_VERSION, MAX_LEVELS, MAX_REVERSE_PRICE_EXPONENT,
+        MAX_SPREAD, MIN_SPREAD,
     },
     vault_seeds,
 };
@@ -85,6 +99,10 @@ pub const MAX_FLIP_CORRECTIONS: u32 = 3;
 /// PlaceLevels, not who can use the market: anyone can still rest their own
 /// orders on it directly, and those fill against the levels as they go up.
 pub const CREATOR_FIRST_PLACE_SLOTS: u64 = 150;
+
+/// Most excess bids one `Sweep` cancels (lowest-priced first); it reports
+/// `more` and the caller calls again.
+pub const MAX_SWEEP_CANCELS: usize = 24;
 
 /// Free blocks Manifest's BatchUpdate keeps in reserve (it replenishes the
 /// free list toward this many after placing, charging the trader).
@@ -884,9 +902,10 @@ pub fn process_fund(program_id: &Pubkey, accounts: &[AccountView]) -> ProgramRes
         &base.program,
     )?;
     // Both balances are always read and deposited, even for an asks-only
-    // ladder: after Fund the vault never signs another token transfer, so
-    // anything left in its token accounts would be stranded. An account that
-    // doesn't exist yet reads as empty.
+    // ladder: after Fund the vault's token accounts are only used by Sweep's
+    // quote payouts, so base left there would be stranded for good, and quote
+    // would sit outside the seat. An account that doesn't exist yet reads as
+    // empty.
     let quote_balance: u64 = vault_token_balance(
         vault_quote_token,
         &header.quote_mint,
@@ -1163,6 +1182,246 @@ pub fn process_place_levels(
         levels_placed: header.levels_placed,
         sealed: sealed as u8,
         _padding: 0,
+    });
+    Ok(())
+}
+
+// ---- Sweep ----------------------------------------------------------------
+
+/// Supply and decimals of a classic SPL Token or Token-2022 mint.
+fn mint_supply_and_decimals(mint: &AccountView) -> Result<(u64, u8), ProgramError> {
+    let program: Pubkey = mint.owner_pubkey();
+    let data = mint.try_borrow()?;
+    if program == spl_token::ID {
+        require(
+            data.len() == MINT_LEN && data[45] == 1,
+            LockError::InvalidMint,
+        )?;
+        return Ok((
+            u64::from_le_bytes(data[36..44].try_into().unwrap()),
+            data[44],
+        ));
+    }
+    require(
+        program == spl_token_2022_interface::ID,
+        LockError::InvalidMint,
+    )?;
+    let state =
+        StateWithExtensions::<Mint2022>::unpack(&data).map_err(|_| LockError::InvalidMint)?;
+    require(state.base.is_initialized, LockError::InvalidMint)?;
+    Ok((state.base.supply, state.base.decimals))
+}
+
+/// (mint, owner, amount) of an initialized token account under `program`.
+fn token_account(
+    token: &AccountView,
+    program: &Pubkey,
+) -> Result<(Pubkey, Pubkey, u64), ProgramError> {
+    require(
+        token.owner_pubkey() == *program,
+        LockError::InvalidTokenAccount,
+    )?;
+    let data = token.try_borrow()?;
+    let shape_ok: bool = data.len() == TOKEN_ACCOUNT_LEN
+        || (*program != spl_token::ID
+            && data.len() > TOKEN_ACCOUNT_LEN
+            && data[TOKEN_ACCOUNT_LEN] == 2);
+    require(shape_ok && data[108] == 1, LockError::InvalidTokenAccount)?;
+    Ok((
+        Pubkey::new_from_array(data[0..32].try_into().unwrap()),
+        Pubkey::new_from_array(data[32..64].try_into().unwrap()),
+        u64::from_le_bytes(data[64..72].try_into().unwrap()),
+    ))
+}
+
+/// Pays out quote the lock's bids can never need, half to the creator and
+/// half to `FEE_WALLET`. Anyone may call it, at any time after sealing.
+///
+/// Every base atom outside the lock could be sold into the lock's bids, best
+/// price first. Those sales would fill the vault's highest bids up to the
+/// circulating supply and never reach the ones below: those are cancelled
+/// (lowest first, `MAX_SWEEP_CANCELS` per call) and their quote, with any
+/// other idle quote in the seat, withdrawn and split. Holders can still sell
+/// everything at exactly the prices they could before. Volume keeps adding
+/// floor (each fill flips into a new reverse order), and a sweep only takes
+/// the part no supply exists to reach.
+pub fn process_sweep(program_id: &Pubkey, accounts: &[AccountView]) -> ProgramResult {
+    let lock: &AccountView = account(accounts, 0)?;
+    let vault: &AccountView = account(accounts, 1)?;
+    let market: &AccountView = account(accounts, 2)?;
+    let base_mint: &AccountView = account(accounts, 3)?;
+    let quote_mint: &AccountView = account(accounts, 4)?;
+    let vault_quote_token: &AccountView = account(accounts, 5)?;
+    let market_quote_vault: &AccountView = account(accounts, 6)?;
+    let creator_quote_token: &AccountView = account(accounts, 7)?;
+    let fee_quote_token: &AccountView = account(accounts, 8)?;
+    let quote_token_program: &AccountView = account(accounts, 9)?;
+    let system_program: &AccountView = account(accounts, 10)?;
+    let manifest_program: &AccountView = account(accounts, 11)?;
+
+    let header: LockHeader = read_header(lock, program_id)?;
+    require(header.status == status::SEALED, LockError::InvalidStatus)?;
+    require(*vault.pubkey() == header.vault, LockError::InvalidVault)?;
+    require(*market.pubkey() == header.market, LockError::InvalidMarket)?;
+    check_key(base_mint, &header.base_mint)?;
+    check_key(quote_mint, &header.quote_mint)?;
+    check_key(system_program, &solana_system_interface::program::ID)?;
+    check_key(manifest_program, &manifest::ID)?;
+    let quote_program: Pubkey = quote_mint.owner_pubkey();
+    check_key(quote_token_program, &quote_program)?;
+
+    // Where the quote may go: the creator's and the fee wallet's accounts for
+    // this quote mint, through the vault's own account (Manifest withdraws
+    // only to the trader's).
+    let (mint, owner, _) = token_account(creator_quote_token, &quote_program)?;
+    require(
+        mint == header.quote_mint && owner == header.creator,
+        LockError::InvalidRecipient,
+    )?;
+    let (mint, owner, _) = token_account(fee_quote_token, &quote_program)?;
+    require(
+        mint == header.quote_mint && owner == FEE_WALLET,
+        LockError::InvalidRecipient,
+    )?;
+    let (mint, owner, _) = token_account(vault_quote_token, &quote_program)?;
+    require(
+        mint == header.quote_mint && owner == header.vault,
+        LockError::InvalidTokenAccount,
+    )?;
+
+    let (supply, _) = mint_supply_and_decimals(base_mint)?;
+    let (_, quote_decimals) = mint_supply_and_decimals(quote_mint)?;
+
+    // Which bids nobody could reach. Read-only pass over the book.
+    let mut lowest: [(u64, DataIndex); MAX_SWEEP_CANCELS] = [(0, 0); MAX_SWEEP_CANCELS];
+    let mut excess: usize = 0;
+    let (circulating, covered) = {
+        let data = market.try_borrow()?;
+        let book = get_dynamic_account::<MarketFixed>(&data);
+        let trader: DataIndex = book.get_trader_index(vault.pubkey());
+        let (free_base, _) = book.get_trader_balance(vault.pubkey());
+        // Base the lock holds: free in its seat or offered in its asks.
+        let mut held: u64 = free_base.as_u64();
+        for (_, order) in book.get_asks().iter::<RestingOrder>() {
+            if order.get_trader_index() == trader {
+                held = held.saturating_add(order.get_num_base_atoms().as_u64());
+            }
+        }
+        let circulating: u64 = supply.saturating_sub(held);
+        // Best bid first: keep bids until they cover the circulating supply.
+        let mut covered: u64 = 0;
+        for (index, order) in book.get_bids().iter::<RestingOrder>() {
+            if order.get_trader_index() != trader {
+                continue;
+            }
+            if covered < circulating {
+                covered = covered.saturating_add(order.get_num_base_atoms().as_u64());
+            } else {
+                // Remember the lowest-priced ones (they come last).
+                lowest[excess % MAX_SWEEP_CANCELS] = (order.get_sequence_number(), index);
+                excess += 1;
+            }
+        }
+        (circulating, covered)
+    };
+
+    let vault_bump: [u8; 1] = [header.vault_bump];
+    let lock_key: Pubkey = *lock.pubkey();
+    let seeds: &[&[&[u8]]] = &[&[b"vault", lock_key.as_ref(), &vault_bump]];
+
+    let cancelled: usize = excess.min(MAX_SWEEP_CANCELS);
+    if cancelled > 0 {
+        let cancels: Vec<CancelOrderParams> = lowest[..cancelled]
+            .iter()
+            .map(|(sequence, index)| CancelOrderParams::new_with_hint(*sequence, Some(*index)))
+            .collect();
+        invoke_signed(
+            &batch_update_instruction(
+                &header.market,
+                &header.vault,
+                None,
+                cancels,
+                // No orders: a sweep never places anything.
+                vec![],
+                None,
+                None,
+                None,
+                None,
+            ),
+            &[vault, market, system_program],
+            seeds,
+        )?;
+    }
+
+    // Everything idle in the seat's quote: the cancelled bids, plus any
+    // rounding dust or funding surplus, which no order can ever use.
+    let (_, free_quote) = vault_free(market, vault)?;
+    if free_quote > 0 {
+        invoke_signed(
+            &withdraw_instruction(
+                &header.market,
+                &header.vault,
+                &header.quote_mint,
+                free_quote,
+                vault_quote_token.pubkey(),
+                quote_program,
+                None,
+            ),
+            &[
+                vault,
+                market,
+                vault_quote_token,
+                market_quote_vault,
+                quote_token_program,
+                quote_mint,
+            ],
+            seeds,
+        )?;
+    }
+
+    // What arrived (net of any transfer fee), plus anything sent to the
+    // vault's account directly.
+    let (_, _, withdrawn) = token_account(vault_quote_token, &quote_program)?;
+    require(withdrawn > 0, LockError::NothingToSweep)?;
+    let to_creator: u64 = withdrawn / 2;
+    let to_fee_wallet: u64 = withdrawn - to_creator;
+    for (destination, amount) in [
+        (creator_quote_token, to_creator),
+        (fee_quote_token, to_fee_wallet),
+    ] {
+        if amount == 0 {
+            continue;
+        }
+        let transfer = spl_token_2022_interface::instruction::transfer_checked(
+            &quote_program,
+            vault_quote_token.pubkey(),
+            quote_mint.pubkey(),
+            destination.pubkey(),
+            vault.pubkey(),
+            &[],
+            amount,
+            quote_decimals,
+        )
+        .map_err(|_| ProgramError::IncorrectProgramId)?;
+        invoke_signed(
+            &transfer,
+            &[vault_quote_token, quote_mint, destination, vault],
+            seeds,
+        )?;
+    }
+
+    emit(&Swept {
+        lock: lock_key,
+        market: header.market,
+        creator: header.creator,
+        circulating,
+        covered,
+        withdrawn,
+        to_creator,
+        to_fee_wallet,
+        bids_cancelled: cancelled as u16,
+        more: (excess > MAX_SWEEP_CANCELS) as u8,
+        _padding: [0; 5],
     });
     Ok(())
 }

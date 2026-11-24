@@ -21,6 +21,11 @@ pub enum LockError {
     NumericalOverflow = 14,
     /// A Token-2022 extension that would break the lock or the market.
     MintExtensionNotAllowed = 15,
+    /// `Sweep` found no excess bids and no idle quote.
+    NothingToSweep = 16,
+    /// `Sweep` was given a payout account that isn't the creator's or the
+    /// fee wallet's quote account.
+    InvalidRecipient = 17,
 }
 
 impl From<LockError> for ProgramError {

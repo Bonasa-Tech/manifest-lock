@@ -2,8 +2,9 @@
 
 Permanently locked liquidity on Manifest. A lock owns a Manifest seat through a
 PDA, deposits tokens into it, and places them as `Reverse` orders. Nothing can
-ever withdraw or cancel them: the program has no instruction that does, and
-nobody else can sign for the PDA.
+ever withdraw or cancel them, with one exception that can't touch anyone's
+exit: `Sweep` pays out floor bids that the whole circulating supply could
+never sell into (see below). Nobody else can sign for the PDA.
 
 Launchbook uses it for every launch (for memecoins, 99% of supply as 100 asks),
 but the program itself is general. A lock can hold any token pair Manifest
@@ -18,19 +19,47 @@ review, then handed to the Manifest multisig).
 ## The guarantee
 
 The vault PDA `["vault", lock]` is the Manifest trader. The program signs for
-it in exactly three places, all with Manifest's own instruction builders
-(`src/processor.rs`):
+it only in these places, all with Manifest's or the token program's own
+instruction builders (`src/processor.rs`):
 
-| Manifest instruction | Where | Effect |
+| Instruction | Where | Effect |
 |---|---|---|
 | `ClaimSeat` | `Fund` | the vault takes its seat |
 | `Deposit` | `Fund` | tokens move **into** the seat |
-| `BatchUpdate`, cancels always empty | `PlaceLevels` | stored levels are placed |
+| `BatchUpdate`, no cancels | `PlaceLevels` | stored levels are placed |
+| `BatchUpdate`, cancels only, no orders | `Sweep` | surplus bids (only) are cancelled |
+| `Withdraw` (quote) | `Sweep` | idle quote moves to the vault's quote account |
+| `TransferChecked` ×2 (quote) | `Sweep` | half to the creator, half to the fee wallet |
 
-There is no `Withdraw`, no cancel, no close and no authority change. The only
-other signed call is the system program's `create_account` for the lock
+There is no other withdrawal or cancel, no close and no authority change. The
+only other signed call is the system program's `create_account` for the lock
 account, signed with the lock seeds. Funds in a lock leave only by being traded
-against its orders.
+against its orders, or as surplus quote through `Sweep`.
+
+**Sweep.** Every fill of a lock's order flips into a new reverse order, so
+the lock keeps the spread: over time its floor bids grow beyond what the
+tokens outside the lock could ever fill. `Sweep` (permissionless, any time
+after sealing) pays out that surplus and nothing else:
+
+1. Circulating supply = the mint's supply minus the lock's own base (free in
+   its seat or offered in its asks). The fee wallet's launch share, every
+   holder and every other order on the market count as circulating.
+2. Walking the vault's bids best price first, it keeps bids until they add up
+   to the circulating supply (a bid partly needed is kept whole), and cancels
+   the ones below: lowest first, up to 24 per call (the `Swept` event's
+   `more` says to call again).
+3. It withdraws all free quote in the seat (those bids, plus rounding dust or
+   funding surplus no order can use) and sends half to the creator's and half
+   to `FEE_WALLET`'s (`LBKQ5db8PtZD9SiMqa5khZTCUo6fUKXtTtV7TCCuWiv`) quote
+   accounts. No other destination is accepted.
+
+Selling the entire circulating supply into the lock fills exactly the same
+bids at the same prices before and after a sweep, so no holder's exit
+changes; asks are never touched and base never leaves. Surplus builds up
+through volume while tokens leave circulation for good (burns, lost keys) or
+come back to the lock's asks. Because bids are only cut whole, a sweep finds
+nothing until the surplus exceeds the lowest needed bid. Fuzzed in
+`fuzz_sweeps_never_reduce_what_holders_can_exit_for`.
 
 **Manifest's reverse-order fee.** Manifest charges the trader of a
 `BatchUpdate` that places reverse orders a flat 5,000 lamports, paid to the
@@ -93,16 +122,17 @@ Check the program's upgrade authority on chain.
 | 1 | `WriteLevels { start, levels }` (more levels, before funding) | creator | READY once all are written |
 | 2 | `Fund` (claim seat, deposit **all** of the vault's token balances) | creator | LOCKED |
 | 3 | `PlaceLevels { count ≤ 25 }` (accounts: lock, vault, market, system, Manifest, payer) | **anyone** (the payer covers Manifest's fee); the first one is the creator's for 150 slots (~30s) after funding | SEALED after the last level |
+| 4 | `Sweep` (accounts: lock, vault, market, base mint, quote mint, vault's quote account, market quote vault, creator's and fee wallet's quote accounts, quote token program, system, Manifest) | **anyone** | SEALED (unchanged) |
 
 `Fund` refuses a ladder the vault can't pay for (after any transfer fee), and
 a ladder where any bid is priced at or above any ask. Clients send the token
 transfer into the vault's token accounts and `Fund` in the same transaction.
 `Fund` takes each mint's token program (accounts 10 and 13). It deposits
 everything in both of the vault's token accounts, even the quote account of an
-asks-only lock: the vault never signs a token transfer again, so anything left
-there would be stranded. `quote_locked` can therefore be above zero for an
+asks-only lock: otherwise it would sit outside the seat (and base left there
+would be stranded for good: the vault only ever transfers quote, in `Sweep`). `quote_locked` can therefore be above zero for an
 asks-only lock (someone sent quote to the vault first); it is surplus in the
-seat, not part of the ladder.
+seat, not part of the ladder. A later `Sweep` pays it out with the other surplus.
 
 ## Token-2022
 
@@ -166,6 +196,7 @@ is_bid u8, padding×2`.
 | `LockCreated` | `[244,216,59,77,83,47,61,196]` | lock, market, creator, vault, lock_id u64, spread u32, num_levels u16 |
 | `LockFunded` | `[203,142,117,101,170,64,161,123]` | lock, market, vault, base_mint, quote_mint, base_locked u64, quote_locked u64, base_supply u64, flags u8, quote_flags u8 |
 | `LevelsPlaced` | `[12,151,138,211,243,28,229,197]` | lock, market, vault, from u16, count u16, levels_placed u16, sealed u8 |
+| `Swept` | `[254,138,9,198,192,61,165,135]` | lock, market, creator, circulating u64, covered u64, withdrawn u64, to_creator u64, to_fee_wallet u64, bids_cancelled u16, more u8 |
 
 ## For indexers
 

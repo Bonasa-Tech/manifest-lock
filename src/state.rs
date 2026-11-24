@@ -11,6 +11,12 @@ use static_assertions::const_assert_eq;
 pub const LOCK_DISCRIMINANT: u64 = 6200244660972238220;
 pub const LOCK_VERSION: u8 = 1;
 
+/// Manifest's fee wallet: receives half of every `Sweep` (the creator gets
+/// the other half). Also holds Launchbook's 1% launch share, which counts as
+/// circulating supply, so it can always be sold into the lock's bids.
+pub const FEE_WALLET: Pubkey =
+    solana_program::pubkey!("LBKQ5db8PtZD9SiMqa5khZTCUo6fUKXtTtV7TCCuWiv");
+
 /// Most levels one lock can hold. A market can carry several locks.
 pub const MAX_LEVELS: u16 = 128;
 
@@ -79,7 +85,9 @@ pub struct LockHeader {
     pub market: Pubkey,
     pub creator: Pubkey,
     /// The Manifest trader: PDA ["vault", lock]. Only this program can sign
-    /// for it, and it never signs a cancel or a withdrawal.
+    /// for it, and it cancels and withdraws only in `Sweep`: surplus bids
+    /// no circulating supply could reach, quote only, paid to the creator and
+    /// `FEE_WALLET`.
     pub vault: Pubkey,
     pub base_mint: Pubkey,
     pub quote_mint: Pubkey,

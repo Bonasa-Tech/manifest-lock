@@ -1,6 +1,7 @@
 //! Instructions. Data is a one byte tag followed by the Borsh params.
 //!
-//! There are exactly four, and none of them moves funds out of anything:
+//! There are exactly five. Only `Sweep` moves funds out of the seat, and only
+//! quote the lock's bids can never need (see `process_sweep`):
 //!
 //! | tag | name          | who        | does                                         |
 //! |-----|---------------|------------|----------------------------------------------|
@@ -8,6 +9,7 @@
 //! | 1   | WriteLevels   | creator    | writes more levels (before funding only)     |
 //! | 2   | Fund          | creator    | claims the vault's seat, deposits everything |
 //! | 3   | PlaceLevels   | anyone     | places the next stored levels                |
+//! | 4   | Sweep         | anyone     | pays out excess bids: half creator, half fee |
 
 use borsh::{BorshDeserialize, BorshSerialize};
 use solana_program::{
@@ -58,6 +60,20 @@ pub enum LockInstruction {
     ///    (and the vault's rent-exempt minimum on the first call), and grows
     ///    the market if it lacks free blocks for the orders
     PlaceLevels = 3,
+    /// Accounts:
+    /// 0. `[]` lock (SEALED)
+    /// 1. `[writable]` vault
+    /// 2. `[writable]` market
+    /// 3. `[]` base mint (for its supply)
+    /// 4. `[]` quote mint
+    /// 5. `[writable]` vault's quote token account (owned by the vault)
+    /// 6. `[writable]` market quote vault
+    /// 7. `[writable]` creator's quote token account (half)
+    /// 8. `[writable]` `FEE_WALLET`'s quote token account (half)
+    /// 9. `[]` quote mint's token program
+    /// 10. `[]` system program
+    /// 11. `[]` Manifest program
+    Sweep = 4,
 }
 
 impl TryFrom<u8> for LockInstruction {
@@ -68,6 +84,7 @@ impl TryFrom<u8> for LockInstruction {
             1 => Ok(Self::WriteLevels),
             2 => Ok(Self::Fund),
             3 => Ok(Self::PlaceLevels),
+            4 => Ok(Self::Sweep),
             _ => Err(()),
         }
     }
@@ -213,5 +230,38 @@ pub fn place_levels_instruction(
             AccountMeta::new(*payer, true),
         ],
         data: data(LockInstruction::PlaceLevels, &PlaceLevelsParams { count }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sweep_instruction(
+    lock: &Pubkey,
+    market: &Pubkey,
+    base_mint: &Pubkey,
+    quote_mint: &Pubkey,
+    vault_quote_token: &Pubkey,
+    creator_quote_token: &Pubkey,
+    fee_wallet_quote_token: &Pubkey,
+    quote_token_program: &Pubkey,
+) -> Instruction {
+    let (vault, _) = get_vault_address(lock);
+    let (market_quote_vault, _) = manifest::validation::get_vault_address(market, quote_mint);
+    Instruction {
+        program_id: crate::ID,
+        accounts: vec![
+            AccountMeta::new_readonly(*lock, false),
+            AccountMeta::new(vault, false),
+            AccountMeta::new(*market, false),
+            AccountMeta::new_readonly(*base_mint, false),
+            AccountMeta::new_readonly(*quote_mint, false),
+            AccountMeta::new(*vault_quote_token, false),
+            AccountMeta::new(market_quote_vault, false),
+            AccountMeta::new(*creator_quote_token, false),
+            AccountMeta::new(*fee_wallet_quote_token, false),
+            AccountMeta::new_readonly(*quote_token_program, false),
+            AccountMeta::new_readonly(solana_system_interface::program::ID, false),
+            AccountMeta::new_readonly(manifest::ID, false),
+        ],
+        data: vec![LockInstruction::Sweep as u8],
     }
 }
