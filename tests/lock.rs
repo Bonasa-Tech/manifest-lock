@@ -1373,7 +1373,6 @@ async fn fuzz_ladders_against_an_opponent_leave_nothing_idle() {
             let h2 = header(&mut env.ctx, &lock).await;
             let unplaced = &levels[h2.levels_placed as usize..];
             let unplaced_base: u64 = unplaced.iter().filter(|l| !l.is_bid).map(|l| l.base_atoms).sum();
-            let unplaced_quote: u64 = unplaced.iter().filter(|l| l.is_bid).map(|l| quote_needed(std::slice::from_ref(l))).sum();
             let m = load_market(&mut env.ctx, &env.market).await;
             let (fb, fq) = m.get_trader_balance(&vault);
             let all_quote = quote_needed(&levels);
