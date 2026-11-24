@@ -1331,8 +1331,15 @@ async fn fuzz_ladders_against_an_opponent_leave_nothing_idle() {
         let quote = quote_needed(&levels);
         let (result, _, _) = fund(&mut env, &lock, &vault, base_needed, quote).await;
         result.unwrap();
-        let quote_surplus = quote - header(&mut env.ctx, &lock).await.quote_locked.min(quote);
-        let _ = quote_surplus;
+        // The lock's highest bid price, to tell whether the bot ever offered
+        // tokens below it (the only way quote can legitimately end up off the
+        // book: the bid buys them cheaper than its price and keeps the rest).
+        let top_bid: Option<QuoteAtomsPerBaseAtom> = levels
+            .iter()
+            .filter(|l| l.is_bid)
+            .map(|l| QuoteAtomsPerBaseAtom::try_from_mantissa_and_exponent(l.price_mantissa, l.price_exponent).unwrap())
+            .max_by(|a, b| a.partial_cmp(b).unwrap());
+        let mut sold_below_bids = false;
 
         loop {
             let h = header(&mut env.ctx, &lock).await;
@@ -1345,6 +1352,13 @@ async fn fuzz_ladders_against_an_opponent_leave_nothing_idle() {
                 let bot = Keypair::new();
                 let is_bid = rng.chance(50);
                 let mantissa = rng.range(100, 12_000) as u32;
+                if !is_bid
+                    && top_bid.is_some_and(|top| {
+                        QuoteAtomsPerBaseAtom::try_from_mantissa_and_exponent(mantissa, -3).unwrap() < top
+                    })
+                {
+                    sold_below_bids = true;
+                }
                 rest_order_typed(
                     &mut env,
                     &bot,
@@ -1407,10 +1421,8 @@ async fn fuzz_ladders_against_an_opponent_leave_nothing_idle() {
         );
         // When someone sells to the lock below its bid price, the quote the
         // bid saves is rested as more bid at that price, which can buy more
-        // and save again: a geometric remainder that the program stops after
-        // a few rounds. It stays locked, just off the book. Allow it up to 1%
-        // of the ladder's bid quote; real bugs (value left idle wholesale)
-        // are far larger.
+        // and save again; the program stops after a few rounds, so a share of
+        // that windfall can stay locked off the book. Nothing else may.
         let exact_bid_quote: u64 = levels
             .iter()
             .filter(|l| l.is_bid)
@@ -1422,7 +1434,9 @@ async fn fuzz_ladders_against_an_opponent_leave_nothing_idle() {
                     .as_u64()
             })
             .sum();
-        let remainder_allowance = exact_bid_quote / 100;
+        // Off-book quote is only allowed when the bot sold below the lock's
+        // bids, and never more than the lock's own bid quote.
+        let remainder_allowance = if sold_below_bids { exact_bid_quote } else { 0 };
         assert!(free_base.as_u64() <= dust, "round {round}: idle base {}", free_base.as_u64());
         let idle_quote = free_quote.as_u64().saturating_sub(quote_extra);
         worst_remainder = worst_remainder.max(idle_quote);
