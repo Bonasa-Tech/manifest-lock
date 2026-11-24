@@ -92,7 +92,12 @@ Check the program's upgrade authority on chain.
 `Fund` refuses a ladder the vault can't pay for (after any transfer fee), and
 a ladder where any bid is priced at or above any ask. Clients send the token
 transfer into the vault's token accounts and `Fund` in the same transaction.
-`Fund` takes each mint's token program (accounts 10 and 13).
+`Fund` takes each mint's token program (accounts 10 and 13). It deposits
+everything in both of the vault's token accounts, even the quote account of an
+asks-only lock: the vault never signs a token transfer again, so anything left
+there would be stranded. `quote_locked` can therefore be above zero for an
+asks-only lock (someone sent quote to the vault first); it is surplus in the
+seat, not part of the ladder.
 
 ## Token-2022
 

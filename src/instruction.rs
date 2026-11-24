@@ -39,7 +39,8 @@ pub enum LockInstruction {
     /// 4. `[]` base mint
     /// 5. `[]` quote mint
     /// 6. `[writable]` vault's base token account (may be uninitialized if no asks)
-    /// 7. `[writable]` vault's quote token account (may be uninitialized if no bids)
+    /// 7. `[writable]` vault's quote token account (may be uninitialized; any
+    ///    balance it holds is deposited, bids or not)
     /// 8. `[writable]` market base vault
     /// 9. `[writable]` market quote vault
     /// 10. `[]` base mint's token program (SPL Token or Token-2022)

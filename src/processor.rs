@@ -834,17 +834,16 @@ pub fn process_fund(program_id: &Pubkey, accounts: &[AccountView]) -> ProgramRes
         &header.vault,
         &base.program,
     )?;
-    // The quote token account is only read (and deposited) when bids need it.
-    let quote_balance: u64 = if quote_needed > 0 {
-        vault_token_balance(
-            vault_quote_token,
-            &header.quote_mint,
-            &header.vault,
-            &quote.program,
-        )?
-    } else {
-        0
-    };
+    // Both balances are always read and deposited, even for an asks-only
+    // ladder: after Fund the vault never signs another token transfer, so
+    // anything left in its token accounts would be stranded. An account that
+    // doesn't exist yet reads as empty.
+    let quote_balance: u64 = vault_token_balance(
+        vault_quote_token,
+        &header.quote_mint,
+        &header.vault,
+        &quote.program,
+    )?;
     // What the seat is credited after any Token-2022 transfer fee.
     let base_locked: u64 = base.net_of_fee(base_balance, epoch)?;
     let quote_locked: u64 = quote.net_of_fee(quote_balance, epoch)?;

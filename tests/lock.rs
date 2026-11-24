@@ -919,8 +919,9 @@ async fn token_2022_quote_with_bids_locks_and_seals() {
     let _ = vault;
 }
 
-/// Asks-only over a Token-2022 quote: the quote account is never read, but
-/// the quote mint's policy and flags still apply (filled asks become quote).
+/// Asks-only over a Token-2022 quote: the (empty) quote account is read
+/// under the Token-2022 program, and the quote mint's policy and flags apply
+/// (filled asks become quote).
 #[tokio::test]
 async fn token_2022_quote_asks_only() {
     let mut env = setup_with(MintKind::Classic, MintKind::Token2022(pyusd_like())).await;
@@ -1796,6 +1797,28 @@ async fn ask_crossing_a_resting_bid_still_builds_the_floor() {
     );
     assert!(!bids.is_empty(), "no floor bid for the crossed levels");
     assert_eq!(free_base.as_u64(), 0);
+}
+
+/// Review P2: quote already sitting in the vault's quote account of an
+/// asks-only lock is deposited and recorded at funding, not stranded in a
+/// token account the vault will never sign for again.
+#[tokio::test]
+async fn asks_only_fund_deposits_stray_quote() {
+    let mut env = setup().await;
+    let levels = asks(5, 1_000_000);
+    let (lock, vault) = create_ready(&mut env, 1, &levels).await;
+    let (result, _, vault_quote) = fund(&mut env, &lock, &vault, 5_000_000, 7_000_000).await;
+    result.unwrap();
+    let h = header(&mut env.ctx, &lock).await;
+    assert_eq!(h.quote_locked, 7_000_000);
+    assert_eq!(token_balance(&mut env.ctx, &vault_quote).await, 0);
+    let market = load_market(&mut env.ctx, &env.market).await;
+    let (_, free_quote) = market.get_trader_balance(&vault);
+    assert_eq!(
+        free_quote.as_u64(),
+        7_000_000,
+        "stray quote not in the seat"
+    );
 }
 
 /// A bid level placed into a resting ask (a general lock with a floor):
