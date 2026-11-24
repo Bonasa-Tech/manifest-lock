@@ -81,8 +81,10 @@ pub const MAX_LEVELS_PER_CAREFUL_PLACE: u8 = 3;
 /// Rounds of "rest what a taker fill brought in at its flip price" per level.
 pub const MAX_FLIP_CORRECTIONS: u32 = 3;
 
-/// Slots after funding (~60s) during which only the creator may make the
-/// first placement.
+/// Slots after funding (~30s at 200ms slots) during which only the creator
+/// may make the first placement of the lock's levels. It controls who can run
+/// PlaceLevels, not who can use the market: anyone can still rest their own
+/// orders on it directly, and those fill against the levels as they go up.
 pub const CREATOR_FIRST_PLACE_SLOTS: u64 = 150;
 
 /// Free blocks Manifest's BatchUpdate keeps in reserve (it replenishes the

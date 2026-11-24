@@ -58,11 +58,15 @@ as the reverse order Manifest would have made: an ask's proceeds as a bid at
 its flip price, a bid's tokens as an ask at its flip price.
 
 **First placement.** `PlaceLevels` is permissionless, but the *first* one
-(which opens the book) is reserved for the creator for 150 slots (~60s) after
-`Fund`. Launchbook sends the creator's dev buy in that same transaction, so
+(which opens the book) is reserved for the creator for 150 slots (~30s at 200ms
+slots) after `Fund`. Launchbook sends the creator's dev buy in that same transaction, so
 without the window a bot could place the levels itself the moment `Fund`
 landed and buy first. After the window anyone may place, so a lock can't be
-left unplaced if its creator disappears.
+left unplaced if its creator disappears. This only controls who can place the
+lock's levels; it does not (and cannot) stop anyone using the market itself.
+Orders resting before the first placement fill against the levels as they go
+up, ahead of a dev buy in the same transaction; they pay at least the ladder
+price, and those fills still build the floor (see above).
 
 **Residual trust:** the Manifest program's upgrade authority could change
 Manifest itself, as for every Manifest market. Until this program is
@@ -83,7 +87,7 @@ Check the program's upgrade authority on chain.
 | 0 | `CreateLock { lock_id, spread, num_levels, levels }` | creator | WRITING, or READY if all levels were given |
 | 1 | `WriteLevels { start, levels }` (more levels, before funding) | creator | READY once all are written |
 | 2 | `Fund` (claim seat, deposit **all** of the vault's token balances) | creator | LOCKED |
-| 3 | `PlaceLevels { count ≤ 25 }` (accounts: lock, vault, market, system, Manifest, payer) | **anyone** (the payer covers Manifest's fee); the first one is the creator's for ~60s after funding | SEALED after the last level |
+| 3 | `PlaceLevels { count ≤ 25 }` (accounts: lock, vault, market, system, Manifest, payer) | **anyone** (the payer covers Manifest's fee); the first one is the creator's for 150 slots (~30s) after funding | SEALED after the last level |
 
 `Fund` refuses a ladder the vault can't pay for (after any transfer fee), and
 a ladder where any bid is priced at or above any ask. Clients send the token
