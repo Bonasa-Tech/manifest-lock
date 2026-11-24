@@ -53,9 +53,14 @@ in the trader's seat. For a lock that would leave value idle forever (the
 vault never withdraws) and skip the floor a fill should create, and anyone
 can trigger it by resting orders before or between placements. So when a
 level could fill against the book, `PlaceLevels` places levels one at a time
-(at most 5 per call; call again until SEALED) and rests whatever each filled
+(at most 3 per call; call again until SEALED) and rests whatever each filled
 as the reverse order Manifest would have made: an ask's proceeds as a bid at
-its flip price, a bid's tokens as an ask at its flip price.
+its flip price, a bid's tokens as an ask at its flip price. A bid is sized
+from its quote budget, not its stored base: it buys whatever the asks at or
+below its price offer and rests the rest, spending the whole budget in one
+order. (Sized by base, a wall of very cheap asks would fill it far under
+budget, and every re-bid of the savings would hit the same wall.) What's left
+after that is rounding dust.
 
 **First placement.** `PlaceLevels` is permissionless, but the *first* one
 (which opens the book) is reserved for the creator for 150 slots (~30s at 200ms

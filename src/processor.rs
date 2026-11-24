@@ -467,6 +467,55 @@ fn batch_may_cross(market: &AccountView, batch: &[Level]) -> Result<bool, Progra
     Ok(false)
 }
 
+/// Base atoms a bid at `price` should be sized to so it spends `budget` quote
+/// atoms in one order: whatever the asks priced at or below `price` sell for,
+/// then the rest resting at `price`. Read-only; Manifest does the actual
+/// matching. Fill costs are rounded up, so the estimate never overspends; any
+/// shortfall is rounding-sized and handled as a correction.
+///
+/// Sizing by base alone (the level's `base_atoms`) would stop the bid once it
+/// had that many atoms, so a book of cheap asks would leave most of the quote
+/// unspent: re-bidding it would hit the same cheap asks again, round after
+/// round, and whatever was left at the cap would sit idle in the seat.
+fn bid_size_for_budget(
+    market: &AccountView,
+    budget: u64,
+    price: QuoteAtomsPerBaseAtom,
+    now_slot: u32,
+) -> Result<u64, ProgramError> {
+    let data = market.try_borrow()?;
+    let book = get_dynamic_account::<MarketFixed>(&data);
+    let mut remaining: u64 = budget;
+    let mut base: u64 = 0;
+    for (_, ask) in book.get_asks().iter::<RestingOrder>() {
+        let ask_price: QuoteAtomsPerBaseAtom = ask.get_price();
+        if ask_price > price || remaining == 0 {
+            break;
+        }
+        if ask.is_expired(now_slot) {
+            continue;
+        }
+        let size: BaseAtoms = ask.get_num_base_atoms();
+        let cost: u64 = ask_price.checked_quote_for_base(size, true)?.as_u64();
+        if cost <= remaining {
+            base = base
+                .checked_add(size.as_u64())
+                .ok_or(LockError::NumericalOverflow)?;
+            remaining -= cost;
+        } else {
+            // Part of this ask uses up the budget.
+            let part: u64 = ask_price
+                .checked_base_for_quote(QuoteAtoms::new(remaining), false)?
+                .as_u64();
+            return Ok(base.checked_add(part).ok_or(LockError::NumericalOverflow)?);
+        }
+    }
+    let rest: u64 = price
+        .checked_base_for_quote(QuoteAtoms::new(remaining), false)?
+        .as_u64();
+    Ok(base.checked_add(rest).ok_or(LockError::NumericalOverflow)?)
+}
+
 /// The price a level's reverse order flips to when it fills, as Manifest
 /// computes it, in mantissa/exponent form: an ask at p comes back as a bid at
 /// p × (1 − spread), a bid at p as an ask at p ÷ (1 − spread). Rounded toward
@@ -1024,31 +1073,50 @@ pub fn process_place_levels(
         // that is never freed, so this path does a few levels per call.
         let careful: &[Level] = &batch[..batch.len().min(MAX_LEVELS_PER_CAREFUL_PLACE as usize)];
         placed = careful.len() as u16;
+        let now_slot: u32 = Clock::get()?.slot as u32;
         for level in careful {
             // Place the level, then rest whatever filled as a taker the way
             // Manifest would have had the order been resting:
             // - an ask's proceeds as a bid at its flip price (the floor);
-            // - a bid's purchase as an ask at its flip price, and any quote it
-            //   saved by buying below its price as more bid at that price.
-            // Those orders can fill as takers too (someone's order beyond the
-            // flip price), so this repeats, bounded per level; anything left
-            // after the cap is rounding-sized unless the book is deliberately
-            // stacked against it.
+            // - a bid's purchase as an ask at its flip price.
+            // Queue entries are (amount, mantissa, exponent, is_bid), where the
+            // amount is base atoms for an ask and a quote budget for a bid: a
+            // bid is sized when placed so it spends its whole budget in one
+            // order (`bid_size_for_budget`). After that nothing in the queue
+            // can cross again (the book is never crossed, and every follow-up
+            // rests on the far side of what it just traded with), so what's
+            // left at the cap is rounding-sized: the bound is for safety.
+            let price0 = level_price(level)?;
+            let first_amount: u64 = if level.is_bid == 1 {
+                price0
+                    .checked_quote_for_base(BaseAtoms::new(level.base_atoms), true)?
+                    .as_u64()
+            } else {
+                level.base_atoms
+            };
             let mut queue: Vec<(u64, u32, i8, bool)> = vec![(
-                level.base_atoms,
+                first_amount,
                 level.price_mantissa,
                 level.price_exponent,
                 level.is_bid == 1,
             )];
-            // First in, first out: a purchase is re-offered before any saved
-            // quote buys more.
+            // First in, first out: a purchase is re-offered before any
+            // rounding remainder buys more.
             let mut next: usize = 0;
             while next < queue.len() && next <= MAX_FLIP_CORRECTIONS as usize {
-                let (size, mantissa, exponent, is_bid) = queue[next];
+                let (amount, mantissa, exponent, is_bid) = queue[next];
                 next += 1;
                 let price =
                     QuoteAtomsPerBaseAtom::try_from_mantissa_and_exponent(mantissa, exponent)
                         .map_err(|_| LockError::InvalidLevel)?;
+                let size: u64 = if is_bid {
+                    bid_size_for_budget(market, amount, price, now_slot)?
+                } else {
+                    amount
+                };
+                if size == 0 {
+                    continue;
+                }
                 let (base_before, quote_before) = vault_free(market, vault)?;
                 place.orders(vec![place.reverse(size, mantissa, exponent, is_bid)])?;
                 let (base_after, quote_after) = vault_free(market, vault)?;
@@ -1059,32 +1127,18 @@ pub fn process_place_levels(
                     if let (Some((m, e)), true) = (flip, bought > 0) {
                         queue.push((bought, m, e, false));
                     }
-                    // Quote the bid didn't spend (it filled below its price):
-                    // more bid at the same price.
-                    let budget: u64 = price
-                        .checked_quote_for_base(BaseAtoms::new(size), true)?
-                        .as_u64();
+                    // Budget the bid didn't spend (rounding): more bid at the
+                    // same price.
                     let debited: u64 = quote_before.saturating_sub(quote_after);
-                    let saved: u64 = budget.saturating_sub(debited);
+                    let saved: u64 = amount.saturating_sub(debited);
                     if saved > 0 {
-                        let more: u64 = price
-                            .checked_base_for_quote(QuoteAtoms::new(saved), false)?
-                            .as_u64();
-                        if more > 0 {
-                            queue.push((more, mantissa, exponent, true));
-                        }
+                        queue.push((saved, mantissa, exponent, true));
                     }
                 } else {
                     // Sold as a taker: the proceeds become the floor.
                     let proceeds: u64 = quote_after.saturating_sub(quote_before);
                     if let (Some((m, e)), true) = (flip, proceeds > 0) {
-                        let base: u64 = QuoteAtomsPerBaseAtom::try_from_mantissa_and_exponent(m, e)
-                            .map_err(|_| LockError::InvalidLevel)?
-                            .checked_base_for_quote(QuoteAtoms::new(proceeds), false)?
-                            .as_u64();
-                        if base > 0 {
-                            queue.push((base, m, e, true));
-                        }
+                        queue.push((proceeds, m, e, true));
                     }
                 }
             }

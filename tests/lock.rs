@@ -1821,6 +1821,48 @@ async fn asks_only_fund_deposits_stray_quote() {
     );
 }
 
+/// Review P1: a wall of very cheap asks resting below the lock's bids. Each
+/// bid level must spend its whole quote budget on the book in one go (the
+/// cheap tokens it buys are offered back as asks), so that once sealed no
+/// quote sits idle in the seat. Sizing bids by their stored base alone left
+/// almost all of it idle: each re-bid hit the cheap wall again until the
+/// correction cap.
+#[tokio::test]
+async fn cheap_ask_wall_cannot_strand_a_bid_budget() {
+    let mut env = setup().await;
+    let levels = bids(4, 1_000_000);
+    let (lock, vault, _, _) = create_and_fund(&mut env, 1, levels.clone()).await;
+    // 1B tokens offered at 0.01, far below the lock's bids (0.90 ... 0.75),
+    // plus a second, slightly dearer wall so fills span prices.
+    let seller = Keypair::new();
+    rest_order(&mut env, &seller, false, 1_000_000_000, 1, -2).await;
+    let seller2 = Keypair::new();
+    rest_order(&mut env, &seller2, false, 50_000_000, 2, -2).await;
+
+    place_all(&mut env, &lock).await;
+
+    let market = load_market(&mut env.ctx, &env.market).await;
+    let (free_base, free_quote) = market.get_trader_balance(&vault);
+    let orders = vault_orders(&market, &vault);
+    println!(
+        "free base {} free quote {} vault orders {}",
+        free_base.as_u64(),
+        free_quote.as_u64(),
+        orders.len()
+    );
+    assert!(
+        free_quote.as_u64() < 1_000,
+        "quote left idle in the seat: {} of {}",
+        free_quote.as_u64(),
+        quote_needed(&levels)
+    );
+    assert_eq!(free_base.as_u64(), 0, "bought tokens left idle");
+    assert!(
+        orders.iter().any(|o| !o.0),
+        "bought tokens not offered back"
+    );
+}
+
 /// A bid level placed into a resting ask (a general lock with a floor):
 /// what the vault buys as a taker must come back as an ask at the flip
 /// price, not sit idle.
