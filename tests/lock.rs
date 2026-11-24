@@ -10,9 +10,7 @@ use manifest_lock::{
         create_lock_instruction, fund_instruction, place_levels_instruction,
         write_levels_instruction, CreateLockParams, LevelParams, WriteLevelsParams,
     },
-    state::{
-        flags, get_lock_address, get_vault_address, status, LockHeader, LOCK_HEADER_SIZE,
-    },
+    state::{flags, get_lock_address, get_vault_address, status, LockHeader, LOCK_HEADER_SIZE},
 };
 use solana_instruction::{error::InstructionError, AccountMeta, Instruction};
 use solana_keypair::Keypair;
@@ -87,7 +85,11 @@ async fn create_mint(ctx: &mut ProgramTestContext, decimals: u8) -> Pubkey {
 /// A token account for `mint` owned by `owner` (works for PDAs too), under
 /// whichever token program owns the mint, sized for its extensions.
 #[allow(deprecated)] // get_required_init_account_extensions: fine for tests
-async fn create_token_account(ctx: &mut ProgramTestContext, mint: &Pubkey, owner: &Pubkey) -> Pubkey {
+async fn create_token_account(
+    ctx: &mut ProgramTestContext,
+    mint: &Pubkey,
+    owner: &Pubkey,
+) -> Pubkey {
     let mint_account = ctx.banks_client.get_account(*mint).await.unwrap().unwrap();
     let program = mint_account.owner;
     let len = if program == spl_token::ID {
@@ -103,13 +105,23 @@ async fn create_token_account(ctx: &mut ProgramTestContext, mint: &Pubkey, owner
     let rent = ctx.banks_client.get_rent().await.unwrap();
     let payer = ctx.payer.pubkey();
     let init = if program == spl_token::ID {
-        spl_token::instruction::initialize_account3(&program, &account.pubkey(), mint, owner).unwrap()
+        spl_token::instruction::initialize_account3(&program, &account.pubkey(), mint, owner)
+            .unwrap()
     } else {
         t22::instruction::initialize_account3(&program, &account.pubkey(), mint, owner).unwrap()
     };
     send(
         ctx,
-        &[create_account(&payer, &account.pubkey(), rent.minimum_balance(len), len as u64, &program), init],
+        &[
+            create_account(
+                &payer,
+                &account.pubkey(),
+                rent.minimum_balance(len),
+                len as u64,
+                &program,
+            ),
+            init,
+        ],
         &[&account],
     )
     .await
@@ -117,7 +129,13 @@ async fn create_token_account(ctx: &mut ProgramTestContext, mint: &Pubkey, owner
     account.pubkey()
 }
 
-fn mint_to_ix(program: &Pubkey, mint: &Pubkey, to: &Pubkey, authority: &Pubkey, amount: u64) -> Instruction {
+fn mint_to_ix(
+    program: &Pubkey,
+    mint: &Pubkey,
+    to: &Pubkey,
+    authority: &Pubkey,
+    amount: u64,
+) -> Instruction {
     if *program == spl_token::ID {
         spl_token::instruction::mint_to(program, mint, to, authority, &[], amount).unwrap()
     } else {
@@ -127,7 +145,13 @@ fn mint_to_ix(program: &Pubkey, mint: &Pubkey, to: &Pubkey, authority: &Pubkey, 
 
 /// Amount of a token account of either program (same base layout).
 async fn token_balance(ctx: &mut ProgramTestContext, account: &Pubkey) -> u64 {
-    let data = ctx.banks_client.get_account(*account).await.unwrap().unwrap().data;
+    let data = ctx
+        .banks_client
+        .get_account(*account)
+        .await
+        .unwrap()
+        .unwrap()
+        .data;
     u64::from_le_bytes(data[64..72].try_into().unwrap())
 }
 
@@ -156,7 +180,10 @@ async fn create_t22_mint(ctx: &mut ProgramTestContext, decimals: u8, ext: T22) -
     let mut init = vec![];
     if ext.permanent_delegate {
         types.push(ExtensionType::PermanentDelegate);
-        init.push(t22::instruction::initialize_permanent_delegate(&program, &mint.pubkey(), &payer).unwrap());
+        init.push(
+            t22::instruction::initialize_permanent_delegate(&program, &mint.pubkey(), &payer)
+                .unwrap(),
+        );
     }
     if let Some(bps) = ext.transfer_fee_bps {
         types.push(ExtensionType::TransferFeeConfig);
@@ -174,24 +201,43 @@ async fn create_t22_mint(ctx: &mut ProgramTestContext, decimals: u8, ext: T22) -
     }
     if ext.pausable {
         types.push(ExtensionType::Pausable);
-        init.push(t22::extension::pausable::instruction::initialize(&program, &mint.pubkey(), &payer).unwrap());
+        init.push(
+            t22::extension::pausable::instruction::initialize(&program, &mint.pubkey(), &payer)
+                .unwrap(),
+        );
     }
     if let Some(hook) = ext.hook {
         types.push(ExtensionType::TransferHook);
         init.push(
-            t22::extension::transfer_hook::instruction::initialize(&program, &mint.pubkey(), Some(payer), hook)
-                .unwrap(),
+            t22::extension::transfer_hook::instruction::initialize(
+                &program,
+                &mint.pubkey(),
+                Some(payer),
+                hook,
+            )
+            .unwrap(),
         );
     }
     if ext.non_transferable {
         types.push(ExtensionType::NonTransferable);
-        init.push(t22::instruction::initialize_non_transferable_mint(&program, &mint.pubkey()).unwrap());
+        init.push(
+            t22::instruction::initialize_non_transferable_mint(&program, &mint.pubkey()).unwrap(),
+        );
     }
     let len = ExtensionType::try_calculate_account_len::<T22Mint>(&types).unwrap();
     let rent = ctx.banks_client.get_rent().await.unwrap();
-    let mut ixs = vec![create_account(&payer, &mint.pubkey(), rent.minimum_balance(len), len as u64, &program)];
+    let mut ixs = vec![create_account(
+        &payer,
+        &mint.pubkey(),
+        rent.minimum_balance(len),
+        len as u64,
+        &program,
+    )];
     ixs.extend(init);
-    ixs.push(t22::instruction::initialize_mint2(&program, &mint.pubkey(), &payer, None, decimals).unwrap());
+    ixs.push(
+        t22::instruction::initialize_mint2(&program, &mint.pubkey(), &payer, None, decimals)
+            .unwrap(),
+    );
     send(ctx, &ixs, &[&mint]).await.unwrap();
     mint.pubkey()
 }
@@ -231,13 +277,24 @@ async fn setup_with(base: MintKind, quote: MintKind) -> Env {
     let (quote_mint, quote_program) = make_mint(&mut ctx, QUOTE_DECIMALS, quote).await;
     let market = Keypair::new();
     let payer = ctx.payer.pubkey();
-    let ixs = create_market_instructions(&market.pubkey(), &base_mint, &quote_mint, &payer).unwrap();
+    let ixs =
+        create_market_instructions(&market.pubkey(), &base_mint, &quote_mint, &payer).unwrap();
     send(&mut ctx, &ixs, &[&market]).await.unwrap();
-    send(&mut ctx, &[expand_ix(&market.pubkey(), &payer, 64)], &[]).await.unwrap();
+    send(&mut ctx, &[expand_ix(&market.pubkey(), &payer, 64)], &[])
+        .await
+        .unwrap();
 
     // The creator is the context payer's clone so it can pay rent directly.
     let creator = ctx.payer.insecure_clone();
-    Env { ctx, base_mint, quote_mint, base_program, quote_program, market: market.pubkey(), creator }
+    Env {
+        ctx,
+        base_mint,
+        quote_mint,
+        base_program,
+        quote_program,
+        market: market.pubkey(),
+        creator,
+    }
 }
 
 /// `n` asks of `size` base atoms, prices 1.00, 1.05, 1.10 ... quote atoms per
@@ -265,7 +322,13 @@ fn bids(n: u16, size: u64) -> Vec<LevelParams> {
 }
 
 async fn header(ctx: &mut ProgramTestContext, lock: &Pubkey) -> LockHeader {
-    let data = ctx.banks_client.get_account(*lock).await.unwrap().unwrap().data;
+    let data = ctx
+        .banks_client
+        .get_account(*lock)
+        .await
+        .unwrap()
+        .unwrap()
+        .data;
     bytemuck::pod_read_unaligned(&data[..LOCK_HEADER_SIZE])
 }
 
@@ -290,7 +353,12 @@ async fn create_ready(env: &mut Env, lock_id: u64, levels: &[LevelParams]) -> (P
         &[create_lock_instruction(
             &creator,
             &env.market,
-            CreateLockParams { lock_id, spread: SPREAD_1PCT, num_levels: n, levels: first.to_vec() },
+            CreateLockParams {
+                lock_id,
+                spread: SPREAD_1PCT,
+                num_levels: n,
+                levels: first.to_vec(),
+            },
         )],
         &[],
     )
@@ -302,7 +370,10 @@ async fn create_ready(env: &mut Env, lock_id: u64, levels: &[LevelParams]) -> (P
             &[write_levels_instruction(
                 &creator,
                 &lock,
-                WriteLevelsParams { start: (first.len() + i * 20) as u16, levels: chunk.to_vec() },
+                WriteLevelsParams {
+                    start: (first.len() + i * 20) as u16,
+                    levels: chunk.to_vec(),
+                },
             )],
             &[],
         )
@@ -336,10 +407,22 @@ async fn fund(
     let vault_quote = create_token_account(&mut env.ctx, &env.quote_mint, vault).await;
     let mut ixs = vec![];
     if base > 0 {
-        ixs.push(mint_to_ix(&env.base_program, &env.base_mint, &vault_base, &creator, base));
+        ixs.push(mint_to_ix(
+            &env.base_program,
+            &env.base_mint,
+            &vault_base,
+            &creator,
+            base,
+        ));
     }
     if quote > 0 {
-        ixs.push(mint_to_ix(&env.quote_program, &env.quote_mint, &vault_quote, &creator, quote));
+        ixs.push(mint_to_ix(
+            &env.quote_program,
+            &env.quote_mint,
+            &vault_quote,
+            &creator,
+            quote,
+        ));
     }
     ixs.push(fund_instruction(
         &creator,
@@ -358,10 +441,19 @@ async fn fund(
 
 /// Creates a lock over `levels`, funds the vault with exactly what it needs,
 /// and returns (lock, vault, vault base account, vault quote account).
-async fn create_and_fund(env: &mut Env, lock_id: u64, levels: Vec<LevelParams>) -> (Pubkey, Pubkey, Pubkey, Pubkey) {
+async fn create_and_fund(
+    env: &mut Env,
+    lock_id: u64,
+    levels: Vec<LevelParams>,
+) -> (Pubkey, Pubkey, Pubkey, Pubkey) {
     let (lock, vault) = create_ready(env, lock_id, &levels).await;
-    let base_needed: u64 = levels.iter().filter(|l| !l.is_bid).map(|l| l.base_atoms).sum();
-    let (result, vault_base, vault_quote) = fund(env, &lock, &vault, base_needed, quote_needed(&levels)).await;
+    let base_needed: u64 = levels
+        .iter()
+        .filter(|l| !l.is_bid)
+        .map(|l| l.base_atoms)
+        .sum();
+    let (result, vault_base, vault_quote) =
+        fund(env, &lock, &vault, base_needed, quote_needed(&levels)).await;
     result.unwrap();
     (lock, vault, vault_base, vault_quote)
 }
@@ -389,13 +481,31 @@ async fn happy_path_asks_and_bids_seal() {
     assert!(send(&mut env.ctx, &[unsigned], &[]).await.is_err());
 
     // 45 levels: 25 then 20. Each call pays Manifest's reverse-order fee.
-    send(&mut env.ctx, &[place_levels_instruction(&lock, &env.market, &env.creator.pubkey(), 25)], &[&env.creator])
-        .await
-        .unwrap();
+    send(
+        &mut env.ctx,
+        &[place_levels_instruction(
+            &lock,
+            &env.market,
+            &env.creator.pubkey(),
+            25,
+        )],
+        &[&env.creator],
+    )
+    .await
+    .unwrap();
     assert_eq!(header(&mut env.ctx, &lock).await.levels_placed, 25);
-    send(&mut env.ctx, &[place_levels_instruction(&lock, &env.market, &env.creator.pubkey(), 20)], &[&env.creator])
-        .await
-        .unwrap();
+    send(
+        &mut env.ctx,
+        &[place_levels_instruction(
+            &lock,
+            &env.market,
+            &env.creator.pubkey(),
+            20,
+        )],
+        &[&env.creator],
+    )
+    .await
+    .unwrap();
     let h = header(&mut env.ctx, &lock).await;
     assert_eq!(h.status, status::SEALED);
     assert_eq!(h.levels_placed, 45);
@@ -407,7 +517,18 @@ async fn happy_path_asks_and_bids_seal() {
     assert_eq!(vault_lamports, rent.minimum_balance(0));
 
     // Nothing more to place.
-    let err = send(&mut env.ctx, &[place_levels_instruction(&lock, &env.market, &env.creator.pubkey(), 1)], &[&env.creator]).await.unwrap_err();
+    let err = send(
+        &mut env.ctx,
+        &[place_levels_instruction(
+            &lock,
+            &env.market,
+            &env.creator.pubkey(),
+            1,
+        )],
+        &[&env.creator],
+    )
+    .await
+    .unwrap_err();
     assert_eq!(custom_error(err), LockError::InvalidStatus as u32);
 }
 
@@ -415,14 +536,35 @@ async fn happy_path_asks_and_bids_seal() {
 async fn a_taker_buys_from_the_lock() {
     let mut env = setup().await;
     let (lock, _, _, _) = create_and_fund(&mut env, 7, asks(10, 1_000_000_000)).await;
-    send(&mut env.ctx, &[place_levels_instruction(&lock, &env.market, &env.creator.pubkey(), 10)], &[&env.creator]).await.unwrap();
+    send(
+        &mut env.ctx,
+        &[place_levels_instruction(
+            &lock,
+            &env.market,
+            &env.creator.pubkey(),
+            10,
+        )],
+        &[&env.creator],
+    )
+    .await
+    .unwrap();
 
     let taker = env.ctx.payer.pubkey();
     let taker_base = create_token_account(&mut env.ctx, &env.base_mint, &taker).await;
     let taker_quote = create_token_account(&mut env.ctx, &env.quote_mint, &taker).await;
-    send(&mut env.ctx, &[mint_to_ix(&env.quote_program, &env.quote_mint, &taker_quote, &taker, 10_000_000_000)], &[])
-        .await
-        .unwrap();
+    send(
+        &mut env.ctx,
+        &[mint_to_ix(
+            &env.quote_program,
+            &env.quote_mint,
+            &taker_quote,
+            &taker,
+            10_000_000_000,
+        )],
+        &[],
+    )
+    .await
+    .unwrap();
     send(
         &mut env.ctx,
         &[swap_instruction(
@@ -457,7 +599,12 @@ async fn only_the_creator_writes_and_funds() {
         &[create_lock_instruction(
             &creator,
             &env.market,
-            CreateLockParams { lock_id: 2, spread: SPREAD_1PCT, num_levels: 4, levels: asks(2, 1_000) },
+            CreateLockParams {
+                lock_id: 2,
+                spread: SPREAD_1PCT,
+                num_levels: 4,
+                levels: asks(2, 1_000),
+            },
         )],
         &[],
     )
@@ -470,7 +617,10 @@ async fn only_the_creator_writes_and_funds() {
         &[write_levels_instruction(
             &stranger.pubkey(),
             &lock,
-            WriteLevelsParams { start: 2, levels: asks(2, 1_000) },
+            WriteLevelsParams {
+                start: 2,
+                levels: asks(2, 1_000),
+            },
         )],
         &[&stranger],
     )
@@ -481,7 +631,14 @@ async fn only_the_creator_writes_and_funds() {
     // A gap is refused.
     let err = send(
         &mut env.ctx,
-        &[write_levels_instruction(&creator, &lock, WriteLevelsParams { start: 3, levels: asks(1, 1_000) })],
+        &[write_levels_instruction(
+            &creator,
+            &lock,
+            WriteLevelsParams {
+                start: 3,
+                levels: asks(1, 1_000),
+            },
+        )],
         &[],
     )
     .await
@@ -494,13 +651,23 @@ async fn crossed_ladder_is_refused() {
     let mut env = setup().await;
     let creator = env.creator.pubkey();
     let mut levels = asks(2, 1_000);
-    levels.push(LevelParams { base_atoms: 1_000, price_mantissa: 200, price_exponent: -2, is_bid: true });
+    levels.push(LevelParams {
+        base_atoms: 1_000,
+        price_mantissa: 200,
+        price_exponent: -2,
+        is_bid: true,
+    });
     let err = send(
         &mut env.ctx,
         &[create_lock_instruction(
             &creator,
             &env.market,
-            CreateLockParams { lock_id: 3, spread: SPREAD_1PCT, num_levels: 3, levels },
+            CreateLockParams {
+                lock_id: 3,
+                spread: SPREAD_1PCT,
+                num_levels: 3,
+                levels,
+            },
         )],
         &[],
     )
@@ -514,16 +681,53 @@ async fn bad_params_are_refused() {
     let mut env = setup().await;
     let creator = env.creator.pubkey();
     for (params, code) in [
-        (CreateLockParams { lock_id: 4, spread: 50, num_levels: 1, levels: asks(1, 1) }, LockError::InvalidSpread),
-        (CreateLockParams { lock_id: 4, spread: 20_000, num_levels: 1, levels: asks(1, 1) }, LockError::InvalidSpread),
-        (CreateLockParams { lock_id: 4, spread: SPREAD_1PCT, num_levels: 0, levels: vec![] }, LockError::InvalidLevelCount),
-        (CreateLockParams { lock_id: 4, spread: SPREAD_1PCT, num_levels: 129, levels: vec![] }, LockError::InvalidLevelCount),
+        (
+            CreateLockParams {
+                lock_id: 4,
+                spread: 50,
+                num_levels: 1,
+                levels: asks(1, 1),
+            },
+            LockError::InvalidSpread,
+        ),
+        (
+            CreateLockParams {
+                lock_id: 4,
+                spread: 20_000,
+                num_levels: 1,
+                levels: asks(1, 1),
+            },
+            LockError::InvalidSpread,
+        ),
+        (
+            CreateLockParams {
+                lock_id: 4,
+                spread: SPREAD_1PCT,
+                num_levels: 0,
+                levels: vec![],
+            },
+            LockError::InvalidLevelCount,
+        ),
+        (
+            CreateLockParams {
+                lock_id: 4,
+                spread: SPREAD_1PCT,
+                num_levels: 129,
+                levels: vec![],
+            },
+            LockError::InvalidLevelCount,
+        ),
         (
             CreateLockParams {
                 lock_id: 4,
                 spread: SPREAD_1PCT,
                 num_levels: 1,
-                levels: vec![LevelParams { base_atoms: 1, price_mantissa: 1, price_exponent: 4, is_bid: false }],
+                levels: vec![LevelParams {
+                    base_atoms: 1,
+                    price_mantissa: 1,
+                    price_exponent: 4,
+                    is_bid: false,
+                }],
             },
             LockError::InvalidLevel,
         ),
@@ -532,14 +736,23 @@ async fn bad_params_are_refused() {
                 lock_id: 4,
                 spread: SPREAD_1PCT,
                 num_levels: 1,
-                levels: vec![LevelParams { base_atoms: 0, price_mantissa: 1, price_exponent: 0, is_bid: false }],
+                levels: vec![LevelParams {
+                    base_atoms: 0,
+                    price_mantissa: 1,
+                    price_exponent: 0,
+                    is_bid: false,
+                }],
             },
             LockError::InvalidLevel,
         ),
     ] {
-        let err = send(&mut env.ctx, &[create_lock_instruction(&creator, &env.market, params)], &[])
-            .await
-            .unwrap_err();
+        let err = send(
+            &mut env.ctx,
+            &[create_lock_instruction(&creator, &env.market, params)],
+            &[],
+        )
+        .await
+        .unwrap_err();
         assert_eq!(custom_error(err), code as u32);
     }
 }
@@ -555,7 +768,12 @@ async fn underfunded_lock_does_not_fund() {
         &[create_lock_instruction(
             &creator,
             &env.market,
-            CreateLockParams { lock_id: 5, spread: SPREAD_1PCT, num_levels: 2, levels: asks(2, 1_000) },
+            CreateLockParams {
+                lock_id: 5,
+                spread: SPREAD_1PCT,
+                num_levels: 2,
+                levels: asks(2, 1_000),
+            },
         )],
         &[],
     )
@@ -566,7 +784,13 @@ async fn underfunded_lock_does_not_fund() {
     let err = send(
         &mut env.ctx,
         &[
-            mint_to_ix(&env.base_program, &env.base_mint, &vault_base, &creator, 1_999),
+            mint_to_ix(
+                &env.base_program,
+                &env.base_mint,
+                &vault_base,
+                &creator,
+                1_999,
+            ),
             fund_instruction(
                 &creator,
                 &lock,
@@ -594,7 +818,18 @@ async fn underfunded_lock_does_not_fund() {
 async fn nothing_can_withdraw_or_cancel() {
     let mut env = setup().await;
     let (lock, vault, _, _) = create_and_fund(&mut env, 6, asks(5, 1_000_000)).await;
-    send(&mut env.ctx, &[place_levels_instruction(&lock, &env.market, &env.creator.pubkey(), 5)], &[&env.creator]).await.unwrap();
+    send(
+        &mut env.ctx,
+        &[place_levels_instruction(
+            &lock,
+            &env.market,
+            &env.creator.pubkey(),
+            5,
+        )],
+        &[&env.creator],
+    )
+    .await
+    .unwrap();
 
     // Manifest Withdraw naming the vault as trader, without its signature.
     let attacker = env.ctx.payer.pubkey();
@@ -615,10 +850,16 @@ async fn nothing_can_withdraw_or_cancel() {
     for tag in 4u8..=255 {
         let ix = Instruction {
             program_id: manifest_lock::ID,
-            accounts: vec![AccountMeta::new(lock, false), AccountMeta::new(vault, false)],
+            accounts: vec![
+                AccountMeta::new(lock, false),
+                AccountMeta::new(vault, false),
+            ],
             data: vec![tag],
         };
-        assert!(send(&mut env.ctx, &[ix], &[]).await.is_err(), "tag {tag} accepted");
+        assert!(
+            send(&mut env.ctx, &[ix], &[]).await.is_err(),
+            "tag {tag} accepted"
+        );
     }
 }
 
@@ -662,9 +903,18 @@ async fn token_2022_quote_with_bids_locks_and_seals() {
     // Classic base whose test mint authority is still live.
     assert_eq!(h.flags, flags::MINT_AUTHORITY_LIVE);
 
-    send(&mut env.ctx, &[place_levels_instruction(&lock, &env.market, &env.creator.pubkey(), 15)], &[&env.creator])
-        .await
-        .unwrap();
+    send(
+        &mut env.ctx,
+        &[place_levels_instruction(
+            &lock,
+            &env.market,
+            &env.creator.pubkey(),
+            15,
+        )],
+        &[&env.creator],
+    )
+    .await
+    .unwrap();
     assert_eq!(header(&mut env.ctx, &lock).await.status, status::SEALED);
     let _ = vault;
 }
@@ -685,7 +935,10 @@ async fn token_2022_quote_asks_only() {
 /// the fee), and refuses funding that only covers the ladder before the fee.
 #[tokio::test]
 async fn token_2022_quote_transfer_fee_is_netted() {
-    let fee = T22 { transfer_fee_bps: Some(100), ..T22::default() };
+    let fee = T22 {
+        transfer_fee_bps: Some(100),
+        ..T22::default()
+    };
     let mut env = setup_with(MintKind::Classic, MintKind::Token2022(fee)).await;
     let levels = bids(3, 1_000_000);
     let need = quote_needed(&levels);
@@ -693,7 +946,10 @@ async fn token_2022_quote_transfer_fee_is_netted() {
     // Exactly the ladder's need, before the 1% fee: not enough.
     let (lock, vault) = create_ready(&mut env, 3, &levels).await;
     let (result, _, _) = fund(&mut env, &lock, &vault, 0, need).await;
-    assert_eq!(custom_error(result.unwrap_err()), LockError::Underfunded as u32);
+    assert_eq!(
+        custom_error(result.unwrap_err()),
+        LockError::Underfunded as u32
+    );
 
     // With headroom for the fee it funds, and records the net amount.
     let (lock, vault) = create_ready(&mut env, 4, &levels).await;
@@ -711,11 +967,29 @@ async fn token_2022_quote_transfer_fee_is_netted() {
 async fn token_2022_breaking_extensions_are_refused() {
     let cases: [(MintKind, MintKind); 3] = [
         // A permanent delegate could pull the locked supply out of the market.
-        (MintKind::Token2022(T22 { permanent_delegate: true, ..T22::default() }), MintKind::Classic),
+        (
+            MintKind::Token2022(T22 {
+                permanent_delegate: true,
+                ..T22::default()
+            }),
+            MintKind::Classic,
+        ),
         // A hook program: Manifest's transfers can't run hooks.
-        (MintKind::Classic, MintKind::Token2022(T22 { hook: Some(Some(Pubkey::new_unique())), ..T22::default() })),
+        (
+            MintKind::Classic,
+            MintKind::Token2022(T22 {
+                hook: Some(Some(Pubkey::new_unique())),
+                ..T22::default()
+            }),
+        ),
         // Non-transferable quote: nothing could trade.
-        (MintKind::Classic, MintKind::Token2022(T22 { non_transferable: true, ..T22::default() })),
+        (
+            MintKind::Classic,
+            MintKind::Token2022(T22 {
+                non_transferable: true,
+                ..T22::default()
+            }),
+        ),
     ];
     for (i, (base, quote)) in cases.into_iter().enumerate() {
         let mut env = setup_with(base, quote).await;
@@ -738,9 +1012,18 @@ async fn token_2022_base_without_risky_extensions() {
     let h = header(&mut env.ctx, &lock).await;
     assert_eq!(h.status, status::LOCKED);
     assert_eq!(h.flags, flags::TOKEN_2022 | flags::MINT_AUTHORITY_LIVE);
-    send(&mut env.ctx, &[place_levels_instruction(&lock, &env.market, &env.creator.pubkey(), 5)], &[&env.creator])
-        .await
-        .unwrap();
+    send(
+        &mut env.ctx,
+        &[place_levels_instruction(
+            &lock,
+            &env.market,
+            &env.creator.pubkey(),
+            5,
+        )],
+        &[&env.creator],
+    )
+    .await
+    .unwrap();
     assert_eq!(header(&mut env.ctx, &lock).await.status, status::SEALED);
 }
 
@@ -757,7 +1040,11 @@ async fn prefunded_lock_address_still_creates() {
     let rent = env.ctx.banks_client.get_rent().await.unwrap();
     send(
         &mut env.ctx,
-        &[solana_system_interface::instruction::transfer(&payer, &lock, rent.minimum_balance(0))],
+        &[solana_system_interface::instruction::transfer(
+            &payer,
+            &lock,
+            rent.minimum_balance(0),
+        )],
         &[],
     )
     .await
@@ -767,7 +1054,13 @@ async fn prefunded_lock_address_still_creates() {
     assert_eq!(lock2, lock);
     let h = header(&mut env.ctx, &lock).await;
     assert_eq!(h.status, status::LOCKED);
-    let account = env.ctx.banks_client.get_account(lock).await.unwrap().unwrap();
+    let account = env
+        .ctx
+        .banks_client
+        .get_account(lock)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(account.owner, manifest_lock::ID);
 }
 
@@ -802,22 +1095,38 @@ impl Rng {
 }
 
 fn rounds(default: u64) -> u64 {
-    std::env::var("LOCK_FUZZ_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    std::env::var("LOCK_FUZZ_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
 }
 
 async fn load_market(ctx: &mut ProgramTestContext, market: &Pubkey) -> MarketValue {
-    let account = ctx.banks_client.get_account(*market).await.unwrap().unwrap();
+    let account = ctx
+        .banks_client
+        .get_account(*market)
+        .await
+        .unwrap()
+        .unwrap();
     get_dynamic_value_or(account.data.as_slice()).unwrap()
 }
 
 /// The vault's resting orders: (is_bid, base atoms, price, reverse spread).
-fn vault_orders(market: &MarketValue, vault: &Pubkey) -> Vec<(bool, u64, QuoteAtomsPerBaseAtom, u16)> {
+fn vault_orders(
+    market: &MarketValue,
+    vault: &Pubkey,
+) -> Vec<(bool, u64, QuoteAtomsPerBaseAtom, u16)> {
     let index = market.get_trader_index(vault);
     let mut out = vec![];
     for (is_bid, side) in [(true, market.get_bids()), (false, market.get_asks())] {
         for (_, order) in side.iter::<RestingOrder>() {
             if order.get_trader_index() == index {
-                out.push((is_bid, order.get_num_base_atoms().as_u64(), order.get_price(), order.get_reverse_spread()));
+                out.push((
+                    is_bid,
+                    order.get_num_base_atoms().as_u64(),
+                    order.get_price(),
+                    order.get_reverse_spread(),
+                ));
             }
         }
     }
@@ -897,7 +1206,10 @@ async fn fuzz_random_ladders_place_exactly_the_stored_levels() {
                 &[write_levels_instruction(
                     &creator,
                     &lock,
-                    WriteLevelsParams { start: written as u16, levels: levels[written..written + n].to_vec() },
+                    WriteLevelsParams {
+                        start: written as u16,
+                        levels: levels[written..written + n].to_vec(),
+                    },
                 )],
                 &[],
             )
@@ -905,29 +1217,54 @@ async fn fuzz_random_ladders_place_exactly_the_stored_levels() {
             .unwrap();
             written += n;
         }
-        assert_eq!(header(&mut env.ctx, &lock).await.status, status::READY, "round {round}");
+        assert_eq!(
+            header(&mut env.ctx, &lock).await.status,
+            status::READY,
+            "round {round}"
+        );
 
-        let base_needed: u64 = levels.iter().filter(|l| !l.is_bid).map(|l| l.base_atoms).sum();
+        let base_needed: u64 = levels
+            .iter()
+            .filter(|l| !l.is_bid)
+            .map(|l| l.base_atoms)
+            .sum();
         // Fund with a random surplus on top of what the ladder needs.
-        let base = base_needed + if rng.chance(50) { 0 } else { rng.range(1, 1_000) };
+        let base = base_needed
+            + if rng.chance(50) {
+                0
+            } else {
+                rng.range(1, 1_000)
+            };
         // Exactly what the program requires (Manifest's own rounding), with a
         // random surplus only half the time, so the exact edge is exercised.
         let exact_quote: u64 = levels
             .iter()
             .filter(|l| l.is_bid)
             .map(|l| {
-                QuoteAtomsPerBaseAtom::try_from_mantissa_and_exponent(l.price_mantissa, l.price_exponent)
-                    .unwrap()
-                    .checked_quote_for_base(manifest::quantities::BaseAtoms::new(l.base_atoms), true)
-                    .unwrap()
-                    .as_u64()
+                QuoteAtomsPerBaseAtom::try_from_mantissa_and_exponent(
+                    l.price_mantissa,
+                    l.price_exponent,
+                )
+                .unwrap()
+                .checked_quote_for_base(manifest::quantities::BaseAtoms::new(l.base_atoms), true)
+                .unwrap()
+                .as_u64()
             })
             .sum();
-        let quote = exact_quote + if rng.chance(50) { 0 } else { rng.range(1, 1_000) };
+        let quote = exact_quote
+            + if rng.chance(50) {
+                0
+            } else {
+                rng.range(1, 1_000)
+            };
         let (result, _, _) = fund(&mut env, &lock, &vault, base, quote).await;
         result.unwrap();
         let h = header(&mut env.ctx, &lock).await;
-        assert_eq!((h.status, h.base_locked), (status::LOCKED, base), "round {round}");
+        assert_eq!(
+            (h.status, h.base_locked),
+            (status::LOCKED, base),
+            "round {round}"
+        );
 
         // Place in random batch sizes until sealed.
         loop {
@@ -939,7 +1276,12 @@ async fn fuzz_random_ladders_place_exactly_the_stored_levels() {
             let count = rng.range(1, remaining.min(25)) as u8;
             send(
                 &mut env.ctx,
-                &[place_levels_instruction(&lock, &env.market, &env.creator.pubkey(), count)],
+                &[place_levels_instruction(
+                    &lock,
+                    &env.market,
+                    &env.creator.pubkey(),
+                    count,
+                )],
                 &[&env.creator],
             )
             .await
@@ -955,18 +1297,30 @@ async fn fuzz_random_ladders_place_exactly_the_stored_levels() {
                 (
                     l.is_bid,
                     l.base_atoms,
-                    QuoteAtomsPerBaseAtom::try_from_mantissa_and_exponent(l.price_mantissa, l.price_exponent).unwrap(),
+                    QuoteAtomsPerBaseAtom::try_from_mantissa_and_exponent(
+                        l.price_mantissa,
+                        l.price_exponent,
+                    )
+                    .unwrap(),
                     spread as u16,
                 )
             })
             .collect();
         expected.sort_by(|a, b| (a.0, a.1, a.2).partial_cmp(&(b.0, b.1, b.2)).unwrap());
-        assert_eq!(vault_orders(&market, &vault), expected, "round {round}: book != stored ladder");
+        assert_eq!(
+            vault_orders(&market, &vault),
+            expected,
+            "round {round}: book != stored ladder"
+        );
 
         // Funds: what isn't resting in asks stays withdrawable-in-seat (and
         // can never be withdrawn, since the vault never signs a withdraw).
         let (free_base, _) = market.get_trader_balance(&vault);
-        assert_eq!(free_base.as_u64(), base - base_needed, "round {round}: base accounting");
+        assert_eq!(
+            free_base.as_u64(),
+            base - base_needed,
+            "round {round}: base accounting"
+        );
     }
 }
 
@@ -980,23 +1334,38 @@ async fn fuzz_attacker_instructions_change_nothing() {
     let mut levels = asks(10, 1_000_000);
     levels.extend(bids(3, 1_000_000));
     let (lock, vault, vault_base, vault_quote) = create_and_fund(&mut env, 1, levels).await;
-    send(&mut env.ctx, &[place_levels_instruction(&lock, &env.market, &env.creator.pubkey(), 13)], &[&env.creator])
-        .await
-        .unwrap();
+    send(
+        &mut env.ctx,
+        &[place_levels_instruction(
+            &lock,
+            &env.market,
+            &env.creator.pubkey(),
+            13,
+        )],
+        &[&env.creator],
+    )
+    .await
+    .unwrap();
 
     // A funded attacker, distinct from the creator.
     let attacker = Keypair::new();
     let payer = env.ctx.payer.pubkey();
     send(
         &mut env.ctx,
-        &[solana_system_interface::instruction::transfer(&payer, &attacker.pubkey(), 10_000_000_000)],
+        &[solana_system_interface::instruction::transfer(
+            &payer,
+            &attacker.pubkey(),
+            10_000_000_000,
+        )],
         &[],
     )
     .await
     .unwrap();
 
-    let (market_base_vault, _) = manifest::validation::get_vault_address(&env.market, &env.base_mint);
-    let (market_quote_vault, _) = manifest::validation::get_vault_address(&env.market, &env.quote_mint);
+    let (market_base_vault, _) =
+        manifest::validation::get_vault_address(&env.market, &env.base_mint);
+    let (market_quote_vault, _) =
+        manifest::validation::get_vault_address(&env.market, &env.quote_mint);
     let pool = [
         lock,
         vault,
@@ -1016,7 +1385,14 @@ async fn fuzz_attacker_instructions_change_nothing() {
     ];
 
     let snapshot = |m: &MarketValue| (vault_orders(m, &vault), m.get_trader_balance(&vault));
-    let lock_before = env.ctx.banks_client.get_account(lock).await.unwrap().unwrap().data;
+    let lock_before = env
+        .ctx
+        .banks_client
+        .get_account(lock)
+        .await
+        .unwrap()
+        .unwrap()
+        .data;
     let market_before = snapshot(&load_market(&mut env.ctx, &env.market).await);
     let vaults_before = (
         token_balance(&mut env.ctx, &market_base_vault).await,
@@ -1038,11 +1414,23 @@ async fn fuzz_attacker_instructions_change_nothing() {
                 &spl_token::ID,
                 &spl_token::ID,
             ),
-            2 => write_levels_instruction(&a, &lock, WriteLevelsParams { start: 0, levels: asks(1, 1) }),
+            2 => write_levels_instruction(
+                &a,
+                &lock,
+                WriteLevelsParams {
+                    start: 0,
+                    levels: asks(1, 1),
+                },
+            ),
             3 => create_lock_instruction(
                 &a,
                 &env.market,
-                CreateLockParams { lock_id: rng.next(), spread: 1_000, num_levels: 1, levels: asks(1, 1) },
+                CreateLockParams {
+                    lock_id: rng.next(),
+                    spread: 1_000,
+                    num_levels: 1,
+                    levels: asks(1, 1),
+                },
             ),
             _ => {
                 // A Manifest Withdraw naming the vault, unsigned.
@@ -1083,7 +1471,11 @@ async fn fuzz_attacker_instructions_change_nothing() {
             ix
         } else {
             // Pure garbage: random tag, data and accounts.
-            let mut data = vec![if rng.chance(70) { rng.range(0, 4) as u8 } else { rng.next() as u8 }];
+            let mut data = vec![if rng.chance(70) {
+                rng.range(0, 4) as u8
+            } else {
+                rng.next() as u8
+            }];
             for _ in 0..rng.range(0, 64) {
                 data.push(rng.next() as u8);
             }
@@ -1091,17 +1483,34 @@ async fn fuzz_attacker_instructions_change_nothing() {
                 .map(|_| {
                     let key = pool[rng.range(0, pool.len() as u64 - 1) as usize];
                     let signer = key == attacker.pubkey();
-                    if rng.chance(50) { AccountMeta::new(key, signer) } else { AccountMeta::new_readonly(key, signer) }
+                    if rng.chance(50) {
+                        AccountMeta::new(key, signer)
+                    } else {
+                        AccountMeta::new_readonly(key, signer)
+                    }
                 })
                 .collect();
-            Instruction { program_id: manifest_lock::ID, accounts, data }
+            Instruction {
+                program_id: manifest_lock::ID,
+                accounts,
+                data,
+            }
         };
         // Only the attacker signs (and pays).
-        if ix.accounts.iter().any(|m| m.is_signer && m.pubkey != attacker.pubkey()) {
+        if ix
+            .accounts
+            .iter()
+            .any(|m| m.is_signer && m.pubkey != attacker.pubkey())
+        {
             continue;
         }
         let blockhash = env.ctx.banks_client.get_latest_blockhash().await.unwrap();
-        let tx = Transaction::new_signed_with_payer(&[ix], Some(&attacker.pubkey()), &[&attacker], blockhash);
+        let tx = Transaction::new_signed_with_payer(
+            &[ix],
+            Some(&attacker.pubkey()),
+            &[&attacker],
+            blockhash,
+        );
         if env.ctx.banks_client.process_transaction(tx).await.is_ok() {
             landed += 1;
         }
@@ -1109,10 +1518,20 @@ async fn fuzz_attacker_instructions_change_nothing() {
 
     // Some attacker transactions may land (e.g. creating their own lock);
     // none may touch ours.
-    let lock_after = env.ctx.banks_client.get_account(lock).await.unwrap().unwrap().data;
+    let lock_after = env
+        .ctx
+        .banks_client
+        .get_account(lock)
+        .await
+        .unwrap()
+        .unwrap()
+        .data;
     assert_eq!(lock_after, lock_before, "lock account changed");
     let market_after = snapshot(&load_market(&mut env.ctx, &env.market).await);
-    assert_eq!(market_after, market_before, "vault orders or seat balance changed");
+    assert_eq!(
+        market_after, market_before,
+        "vault orders or seat balance changed"
+    );
     assert_eq!(
         (
             token_balance(&mut env.ctx, &market_base_vault).await,
@@ -1136,29 +1555,57 @@ async fn first_placement_is_reserved_for_the_creator() {
     let payer = env.ctx.payer.pubkey();
     send(
         &mut env.ctx,
-        &[solana_system_interface::instruction::transfer(&payer, &stranger.pubkey(), 1_000_000_000)],
+        &[solana_system_interface::instruction::transfer(
+            &payer,
+            &stranger.pubkey(),
+            1_000_000_000,
+        )],
         &[],
     )
     .await
     .unwrap();
     let blockhash = env.ctx.banks_client.get_latest_blockhash().await.unwrap();
     let tx = Transaction::new_signed_with_payer(
-        &[place_levels_instruction(&lock, &env.market, &stranger.pubkey(), 5)],
+        &[place_levels_instruction(
+            &lock,
+            &env.market,
+            &stranger.pubkey(),
+            5,
+        )],
         Some(&stranger.pubkey()),
         &[&stranger],
         blockhash,
     );
-    let err = env.ctx.banks_client.process_transaction(tx).await.unwrap_err();
+    let err = env
+        .ctx
+        .banks_client
+        .process_transaction(tx)
+        .await
+        .unwrap_err();
     assert_eq!(custom_error(err), LockError::NotCreator as u32);
 
     // The creator can.
-    send(&mut env.ctx, &[place_levels_instruction(&lock, &env.market, &env.creator.pubkey(), 5)], &[&env.creator])
-        .await
-        .unwrap();
+    send(
+        &mut env.ctx,
+        &[place_levels_instruction(
+            &lock,
+            &env.market,
+            &env.creator.pubkey(),
+            5,
+        )],
+        &[&env.creator],
+    )
+    .await
+    .unwrap();
     // After the first placement, anyone may continue.
     let blockhash = env.ctx.banks_client.get_latest_blockhash().await.unwrap();
     let tx = Transaction::new_signed_with_payer(
-        &[place_levels_instruction(&lock, &env.market, &stranger.pubkey(), 5)],
+        &[place_levels_instruction(
+            &lock,
+            &env.market,
+            &stranger.pubkey(),
+            5,
+        )],
         Some(&stranger.pubkey()),
         &[&stranger],
         blockhash,
@@ -1173,20 +1620,31 @@ async fn anyone_places_after_the_creator_window() {
     let mut env = setup().await;
     let (lock, _, _, _) = create_and_fund(&mut env, 1, asks(5, 1_000_000)).await;
     let funded = header(&mut env.ctx, &lock).await.funded_slot;
-    env.ctx.warp_to_slot(funded + manifest_lock::processor::CREATOR_FIRST_PLACE_SLOTS + 2).unwrap();
+    env.ctx
+        .warp_to_slot(funded + manifest_lock::processor::CREATOR_FIRST_PLACE_SLOTS + 2)
+        .unwrap();
 
     let stranger = Keypair::new();
     let payer = env.ctx.payer.pubkey();
     send(
         &mut env.ctx,
-        &[solana_system_interface::instruction::transfer(&payer, &stranger.pubkey(), 1_000_000_000)],
+        &[solana_system_interface::instruction::transfer(
+            &payer,
+            &stranger.pubkey(),
+            1_000_000_000,
+        )],
         &[],
     )
     .await
     .unwrap();
     let blockhash = env.ctx.banks_client.get_latest_blockhash().await.unwrap();
     let tx = Transaction::new_signed_with_payer(
-        &[place_levels_instruction(&lock, &env.market, &stranger.pubkey(), 5)],
+        &[place_levels_instruction(
+            &lock,
+            &env.market,
+            &stranger.pubkey(),
+            5,
+        )],
         Some(&stranger.pubkey()),
         &[&stranger],
         blockhash,
@@ -1207,15 +1665,31 @@ async fn place_all(env: &mut Env, lock: &Pubkey) {
             return;
         }
         let count = (h.num_levels - h.levels_placed).min(25) as u8;
-        send(&mut env.ctx, &[place_levels_instruction(lock, &env.market, &env.creator.pubkey(), count)], &[&env.creator])
-            .await
-            .unwrap();
+        send(
+            &mut env.ctx,
+            &[place_levels_instruction(
+                lock,
+                &env.market,
+                &env.creator.pubkey(),
+                count,
+            )],
+            &[&env.creator],
+        )
+        .await
+        .unwrap();
     }
     panic!("lock never sealed");
 }
 
 /// Someone else's funded seat on the market, for resting their own orders.
-async fn rest_order(env: &mut Env, who: &Keypair, is_bid: bool, base_atoms: u64, mantissa: u32, exponent: i8) {
+async fn rest_order(
+    env: &mut Env,
+    who: &Keypair,
+    is_bid: bool,
+    base_atoms: u64,
+    mantissa: u32,
+    exponent: i8,
+) {
     rest_order_typed(env, who, is_bid, base_atoms, mantissa, exponent, false).await
 }
 
@@ -1230,15 +1704,28 @@ async fn rest_order_typed(
     reverse: bool,
 ) {
     use manifest::program::{
-        batch_update::PlaceOrderParams, batch_update_instruction, claim_seat_instruction, deposit_instruction,
+        batch_update::PlaceOrderParams, batch_update_instruction, claim_seat_instruction,
+        deposit_instruction,
     };
     use manifest::state::OrderType;
-    let (order_type, last_valid) = if reverse { (OrderType::Reverse, 1_000) } else { (OrderType::Limit, 0) };
+    let (order_type, last_valid) = if reverse {
+        (OrderType::Reverse, 1_000)
+    } else {
+        (OrderType::Limit, 0)
+    };
     let trader = who.pubkey();
     let payer = env.ctx.payer.pubkey();
-    send(&mut env.ctx, &[solana_system_interface::instruction::transfer(&payer, &trader, 1_000_000_000)], &[])
-        .await
-        .unwrap();
+    send(
+        &mut env.ctx,
+        &[solana_system_interface::instruction::transfer(
+            &payer,
+            &trader,
+            1_000_000_000,
+        )],
+        &[],
+    )
+    .await
+    .unwrap();
     let (mint, program) = if is_bid {
         (env.quote_mint, env.quote_program)
     } else {
@@ -1247,7 +1734,11 @@ async fn rest_order_typed(
     let token = create_token_account(&mut env.ctx, &mint, &trader).await;
     // Enough quote for any test bid (well below any supply limit across many
     // bots); asks need exactly their base.
-    let amount = if is_bid { 1_000_000_000_000_000 } else { base_atoms };
+    let amount = if is_bid {
+        1_000_000_000_000_000
+    } else {
+        base_atoms
+    };
     let ixs = vec![
         mint_to_ix(&program, &mint, &token, &env.creator.pubkey(), amount),
         claim_seat_instruction(&env.market, &trader),
@@ -1257,7 +1748,9 @@ async fn rest_order_typed(
             &trader,
             None,
             vec![],
-            vec![PlaceOrderParams::new(base_atoms, mantissa, exponent, is_bid, order_type, last_valid)],
+            vec![PlaceOrderParams::new(
+                base_atoms, mantissa, exponent, is_bid, order_type, last_valid,
+            )],
             None,
             None,
             None,
@@ -1265,7 +1758,8 @@ async fn rest_order_typed(
         ),
     ];
     let blockhash = env.ctx.banks_client.get_latest_blockhash().await.unwrap();
-    let tx = Transaction::new_signed_with_payer(&ixs, Some(&trader), &[who, &env.creator], blockhash);
+    let tx =
+        Transaction::new_signed_with_payer(&ixs, Some(&trader), &[who, &env.creator], blockhash);
     env.ctx.banks_client.process_transaction(tx).await.unwrap();
 }
 
@@ -1288,9 +1782,18 @@ async fn ask_crossing_a_resting_bid_still_builds_the_floor() {
     let (free_base, free_quote) = market.get_trader_balance(&vault);
     let orders = vault_orders(&market, &vault);
     let bids: Vec<_> = orders.iter().filter(|o| o.0).collect();
-    println!("free base {} free quote {} vault bids {:?}", free_base.as_u64(), free_quote.as_u64(), bids);
+    println!(
+        "free base {} free quote {} vault bids {:?}",
+        free_base.as_u64(),
+        free_quote.as_u64(),
+        bids
+    );
     // What the bot paid is on the book as floor bids, not idle (dust aside).
-    assert!(free_quote.as_u64() < 1_000, "quote left idle in the seat: {}", free_quote.as_u64());
+    assert!(
+        free_quote.as_u64() < 1_000,
+        "quote left idle in the seat: {}",
+        free_quote.as_u64()
+    );
     assert!(!bids.is_empty(), "no floor bid for the crossed levels");
     assert_eq!(free_base.as_u64(), 0);
 }
@@ -1309,7 +1812,10 @@ async fn bid_crossing_a_resting_ask_offers_the_tokens_back() {
     place_all(&mut env, &lock).await;
     let market = load_market(&mut env.ctx, &env.market).await;
     let (free_base, _) = market.get_trader_balance(&vault);
-    let asks: Vec<_> = vault_orders(&market, &vault).into_iter().filter(|o| !o.0).collect();
+    let asks: Vec<_> = vault_orders(&market, &vault)
+        .into_iter()
+        .filter(|o| !o.0)
+        .collect();
     assert_eq!(free_base.as_u64(), 0, "bought tokens left idle");
     assert!(!asks.is_empty(), "bought tokens not offered back");
 }
@@ -1327,7 +1833,11 @@ async fn fuzz_ladders_against_an_opponent_leave_nothing_idle() {
         let mut env = setup().await;
         let levels = random_ladder(&mut rng);
         let (lock, vault) = create_ready(&mut env, round, &levels).await;
-        let base_needed: u64 = levels.iter().filter(|l| !l.is_bid).map(|l| l.base_atoms).sum();
+        let base_needed: u64 = levels
+            .iter()
+            .filter(|l| !l.is_bid)
+            .map(|l| l.base_atoms)
+            .sum();
         let quote = quote_needed(&levels);
         let (result, _, _) = fund(&mut env, &lock, &vault, base_needed, quote).await;
         result.unwrap();
@@ -1337,7 +1847,13 @@ async fn fuzz_ladders_against_an_opponent_leave_nothing_idle() {
         let top_bid: Option<QuoteAtomsPerBaseAtom> = levels
             .iter()
             .filter(|l| l.is_bid)
-            .map(|l| QuoteAtomsPerBaseAtom::try_from_mantissa_and_exponent(l.price_mantissa, l.price_exponent).unwrap())
+            .map(|l| {
+                QuoteAtomsPerBaseAtom::try_from_mantissa_and_exponent(
+                    l.price_mantissa,
+                    l.price_exponent,
+                )
+                .unwrap()
+            })
             .max_by(|a, b| a.partial_cmp(b).unwrap());
         let mut sold_below_bids = false;
 
@@ -1354,7 +1870,8 @@ async fn fuzz_ladders_against_an_opponent_leave_nothing_idle() {
                 let mantissa = rng.range(100, 12_000) as u32;
                 if !is_bid
                     && top_bid.is_some_and(|top| {
-                        QuoteAtomsPerBaseAtom::try_from_mantissa_and_exponent(mantissa, -3).unwrap() < top
+                        QuoteAtomsPerBaseAtom::try_from_mantissa_and_exponent(mantissa, -3).unwrap()
+                            < top
                     })
                 {
                     sold_below_bids = true;
@@ -1373,11 +1890,24 @@ async fn fuzz_ladders_against_an_opponent_leave_nothing_idle() {
             let remaining = (h.num_levels - h.levels_placed) as u64;
             let count = rng.range(1, remaining.min(25)) as u8;
             let before = load_market(&mut env.ctx, &env.market).await;
-            let best_bid = before.get_bids().iter::<RestingOrder>().next().map(|(_, o)| o.get_price());
-            let best_ask = before.get_asks().iter::<RestingOrder>().next().map(|(_, o)| o.get_price());
+            let best_bid = before
+                .get_bids()
+                .iter::<RestingOrder>()
+                .next()
+                .map(|(_, o)| o.get_price());
+            let best_ask = before
+                .get_asks()
+                .iter::<RestingOrder>()
+                .next()
+                .map(|(_, o)| o.get_price());
             send(
                 &mut env.ctx,
-                &[place_levels_instruction(&lock, &env.market, &env.creator.pubkey(), count)],
+                &[place_levels_instruction(
+                    &lock,
+                    &env.market,
+                    &env.creator.pubkey(),
+                    count,
+                )],
                 &[&env.creator],
             )
             .await
@@ -1386,11 +1916,17 @@ async fn fuzz_ladders_against_an_opponent_leave_nothing_idle() {
             // balances may also hold not-yet-placed levels' funds and surplus.
             let h2 = header(&mut env.ctx, &lock).await;
             let unplaced = &levels[h2.levels_placed as usize..];
-            let unplaced_base: u64 = unplaced.iter().filter(|l| !l.is_bid).map(|l| l.base_atoms).sum();
+            let unplaced_base: u64 = unplaced
+                .iter()
+                .filter(|l| !l.is_bid)
+                .map(|l| l.base_atoms)
+                .sum();
             let m = load_market(&mut env.ctx, &env.market).await;
             let (fb, fq) = m.get_trader_balance(&vault);
             let all_quote = quote_needed(&levels);
-            if fb.as_u64() > unplaced_base + 20 * levels.len() as u64 || fq.as_u64() > all_quote + 20 * levels.len() as u64 {
+            if fb.as_u64() > unplaced_base + 20 * levels.len() as u64
+                || fq.as_u64() > all_quote + 20 * levels.len() as u64
+            {
                 let batch = &levels[h.levels_placed as usize..h2.levels_placed as usize];
                 panic!(
                     "round {round}: idle after placing {}..{} (asked {count}): free base {} (unplaced {unplaced_base}), free quote {} (all bid quote {all_quote})\nbest bid {:?} best ask {:?}\nbatch {:?}",
@@ -1411,11 +1947,17 @@ async fn fuzz_ladders_against_an_opponent_leave_nothing_idle() {
                 .iter()
                 .filter(|l| l.is_bid)
                 .map(|l| {
-                    QuoteAtomsPerBaseAtom::try_from_mantissa_and_exponent(l.price_mantissa, l.price_exponent)
-                        .unwrap()
-                        .checked_quote_for_base(manifest::quantities::BaseAtoms::new(l.base_atoms), true)
-                        .unwrap()
-                        .as_u64()
+                    QuoteAtomsPerBaseAtom::try_from_mantissa_and_exponent(
+                        l.price_mantissa,
+                        l.price_exponent,
+                    )
+                    .unwrap()
+                    .checked_quote_for_base(
+                        manifest::quantities::BaseAtoms::new(l.base_atoms),
+                        true,
+                    )
+                    .unwrap()
+                    .as_u64()
                 })
                 .sum(),
         );
@@ -1427,17 +1969,24 @@ async fn fuzz_ladders_against_an_opponent_leave_nothing_idle() {
             .iter()
             .filter(|l| l.is_bid)
             .map(|l| {
-                QuoteAtomsPerBaseAtom::try_from_mantissa_and_exponent(l.price_mantissa, l.price_exponent)
-                    .unwrap()
-                    .checked_quote_for_base(manifest::quantities::BaseAtoms::new(l.base_atoms), true)
-                    .unwrap()
-                    .as_u64()
+                QuoteAtomsPerBaseAtom::try_from_mantissa_and_exponent(
+                    l.price_mantissa,
+                    l.price_exponent,
+                )
+                .unwrap()
+                .checked_quote_for_base(manifest::quantities::BaseAtoms::new(l.base_atoms), true)
+                .unwrap()
+                .as_u64()
             })
             .sum();
         // Off-book quote is only allowed when the bot sold below the lock's
         // bids, and never more than the lock's own bid quote.
         let remainder_allowance = if sold_below_bids { exact_bid_quote } else { 0 };
-        assert!(free_base.as_u64() <= dust, "round {round}: idle base {}", free_base.as_u64());
+        assert!(
+            free_base.as_u64() <= dust,
+            "round {round}: idle base {}",
+            free_base.as_u64()
+        );
         let idle_quote = free_quote.as_u64().saturating_sub(quote_extra);
         worst_remainder = worst_remainder.max(idle_quote);
         assert!(
@@ -1455,13 +2004,23 @@ async fn fuzz_ladders_against_an_opponent_leave_nothing_idle() {
 async fn levels_that_cannot_flip_are_refused() {
     let mut env = setup().await;
     let creator = env.creator.pubkey();
-    let levels = vec![LevelParams { base_atoms: 1, price_mantissa: u32::MAX, price_exponent: 3, is_bid: true }];
+    let levels = vec![LevelParams {
+        base_atoms: 1,
+        price_mantissa: u32::MAX,
+        price_exponent: 3,
+        is_bid: true,
+    }];
     let err = send(
         &mut env.ctx,
         &[create_lock_instruction(
             &creator,
             &env.market,
-            CreateLockParams { lock_id: 1, spread: SPREAD_1PCT, num_levels: 1, levels },
+            CreateLockParams {
+                lock_id: 1,
+                spread: SPREAD_1PCT,
+                num_levels: 1,
+                levels,
+            },
         )],
         &[],
     )

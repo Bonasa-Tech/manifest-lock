@@ -27,11 +27,11 @@
 //! for the seat and the orders: otherwise Manifest would charge the vault.
 
 use borsh::BorshDeserialize;
+use hypertree::HyperTreeValueIteratorTrait;
 use manifest::{
     program::{
         batch_update::PlaceOrderParams, batch_update_instruction, claim_seat_instruction,
-        deposit_instruction, expand_market_instruction, get_dynamic_account, invoke,
-        invoke_signed,
+        deposit_instruction, expand_market_instruction, get_dynamic_account, invoke, invoke_signed,
     },
     quantities::{BaseAtoms, QuoteAtoms, QuoteAtomsPerBaseAtom, WrapperU64},
     state::{
@@ -40,7 +40,6 @@ use manifest::{
     },
     validation::AccountViewExt,
 };
-use hypertree::HyperTreeValueIteratorTrait;
 use pinocchio::{
     account::AccountView,
     error::ProgramError,
@@ -104,7 +103,9 @@ fn require(condition: bool, error: LockError) -> ProgramResult {
 }
 
 fn account(accounts: &[AccountView], index: usize) -> Result<&AccountView, ProgramError> {
-    accounts.get(index).ok_or(ProgramError::NotEnoughAccountKeys)
+    accounts
+        .get(index)
+        .ok_or(ProgramError::NotEnoughAccountKeys)
 }
 
 fn check_signer(info: &AccountView) -> ProgramResult {
@@ -126,9 +127,15 @@ fn check_key(info: &AccountView, expected: &Pubkey) -> ProgramResult {
 // ---- Lock account access --------------------------------------------------
 
 fn read_header(lock: &AccountView, program_id: &Pubkey) -> Result<LockHeader, ProgramError> {
-    require(lock.owner_pubkey() == *program_id, LockError::InvalidLockAccount)?;
+    require(
+        lock.owner_pubkey() == *program_id,
+        LockError::InvalidLockAccount,
+    )?;
     let data = lock.try_borrow()?;
-    require(data.len() >= LOCK_HEADER_SIZE, LockError::InvalidLockAccount)?;
+    require(
+        data.len() >= LOCK_HEADER_SIZE,
+        LockError::InvalidLockAccount,
+    )?;
     let header: LockHeader = bytemuck::pod_read_unaligned(&data[..LOCK_HEADER_SIZE]);
     require(
         header.discriminant == LOCK_DISCRIMINANT
@@ -227,7 +234,10 @@ fn ladder_requirements(levels: &[Level]) -> Result<(u64, u64), ProgramError> {
 
 /// Base and quote mints of a Manifest market.
 fn market_mints(market: &AccountView) -> Result<(Pubkey, Pubkey), ProgramError> {
-    require(market.owner_pubkey() == manifest::ID, LockError::InvalidMarket)?;
+    require(
+        market.owner_pubkey() == manifest::ID,
+        LockError::InvalidMarket,
+    )?;
     let data = market.try_borrow()?;
     require(data.len() >= MARKET_FIXED_SIZE, LockError::InvalidMarket)?;
     require(
@@ -258,7 +268,9 @@ impl MintInfo {
                 let fee: u64 = config
                     .calculate_epoch_fee(epoch, amount)
                     .ok_or(LockError::NumericalOverflow)?;
-                Ok(amount.checked_sub(fee).ok_or(LockError::NumericalOverflow)?)
+                Ok(amount
+                    .checked_sub(fee)
+                    .ok_or(LockError::NumericalOverflow)?)
             }
         }
     }
@@ -283,7 +295,10 @@ fn mint_info(mint: &AccountView, is_base: bool) -> Result<MintInfo, ProgramError
     let mut bits: u8 = 0;
 
     if program == spl_token::ID {
-        require(data.len() == MINT_LEN && data[45] == 1, LockError::InvalidMint)?;
+        require(
+            data.len() == MINT_LEN && data[45] == 1,
+            LockError::InvalidMint,
+        )?;
         if data[0..4] != [0, 0, 0, 0] {
             bits |= flags::MINT_AUTHORITY_LIVE;
         }
@@ -298,9 +313,12 @@ fn mint_info(mint: &AccountView, is_base: bool) -> Result<MintInfo, ProgramError
         });
     }
 
-    require(program == spl_token_2022_interface::ID, LockError::InvalidMint)?;
-    let state = StateWithExtensions::<Mint2022>::unpack(&data)
-        .map_err(|_| LockError::InvalidMint)?;
+    require(
+        program == spl_token_2022_interface::ID,
+        LockError::InvalidMint,
+    )?;
+    let state =
+        StateWithExtensions::<Mint2022>::unpack(&data).map_err(|_| LockError::InvalidMint)?;
     require(state.base.is_initialized, LockError::InvalidMint)?;
     bits |= flags::TOKEN_2022;
     if state.base.mint_authority.is_some() {
@@ -359,7 +377,10 @@ fn vault_token_balance(
     if token.data_len() == 0 {
         return Ok(0);
     }
-    require(token.owner_pubkey() == *program, LockError::InvalidTokenAccount)?;
+    require(
+        token.owner_pubkey() == *program,
+        LockError::InvalidTokenAccount,
+    )?;
     let data = token.try_borrow()?;
     // Token-2022 accounts are the classic 165 bytes plus an account-type byte
     // (2 = account) and extensions; the base layout is identical.
@@ -412,7 +433,8 @@ fn ensure_free_blocks(
 /// The vault's free (not resting) balances in its seat.
 fn vault_free(market: &AccountView, vault: &AccountView) -> Result<(u64, u64), ProgramError> {
     let data = market.try_borrow()?;
-    let (base, quote) = get_dynamic_account::<MarketFixed>(&data).get_trader_balance(vault.pubkey());
+    let (base, quote) =
+        get_dynamic_account::<MarketFixed>(&data).get_trader_balance(vault.pubkey());
     Ok((base.as_u64(), quote.as_u64()))
 }
 
@@ -421,10 +443,16 @@ fn vault_free(market: &AccountView, vault: &AccountView) -> Result<(u64, u64), P
 fn batch_may_cross(market: &AccountView, batch: &[Level]) -> Result<bool, ProgramError> {
     let data = market.try_borrow()?;
     let book = get_dynamic_account::<MarketFixed>(&data);
-    let best_bid: Option<QuoteAtomsPerBaseAtom> =
-        book.get_bids().iter::<RestingOrder>().next().map(|(_, o)| o.get_price());
-    let best_ask: Option<QuoteAtomsPerBaseAtom> =
-        book.get_asks().iter::<RestingOrder>().next().map(|(_, o)| o.get_price());
+    let best_bid: Option<QuoteAtomsPerBaseAtom> = book
+        .get_bids()
+        .iter::<RestingOrder>()
+        .next()
+        .map(|(_, o)| o.get_price());
+    let best_ask: Option<QuoteAtomsPerBaseAtom> = book
+        .get_asks()
+        .iter::<RestingOrder>()
+        .next()
+        .map(|(_, o)| o.get_price());
     for level in batch {
         let price: QuoteAtomsPerBaseAtom = level_price(level)?;
         let crosses: bool = if level.is_bid == 1 {
@@ -444,7 +472,12 @@ fn batch_may_cross(market: &AccountView, batch: &[Level]) -> Result<bool, Progra
 /// p × (1 − spread), a bid at p as an ask at p ÷ (1 − spread). Rounded toward
 /// the vault (bids down, asks up) when precision has to be dropped. None if
 /// the result can't be expressed as a reverse order price.
-fn flip_price(price_mantissa: u32, price_exponent: i8, is_bid: bool, spread: u32) -> Option<(u32, i8)> {
+fn flip_price(
+    price_mantissa: u32,
+    price_exponent: i8,
+    is_bid: bool,
+    spread: u32,
+) -> Option<(u32, i8)> {
     const UNIT: u64 = 100_000;
     let s: u64 = spread as u64;
     let (mut mantissa, mut exponent): (u64, i32) = if is_bid {
@@ -452,10 +485,17 @@ fn flip_price(price_mantissa: u32, price_exponent: i8, is_bid: bool, spread: u32
         let denominator: u64 = UNIT - s;
         (numerator.div_ceil(denominator), price_exponent as i32)
     } else {
-        (price_mantissa as u64 * (UNIT - s), price_exponent as i32 - 5)
+        (
+            price_mantissa as u64 * (UNIT - s),
+            price_exponent as i32 - 5,
+        )
     };
     while mantissa > u32::MAX as u64 || exponent < QuoteAtomsPerBaseAtom::MIN_EXP as i32 {
-        mantissa = if is_bid { mantissa.div_ceil(10) } else { mantissa / 10 };
+        mantissa = if is_bid {
+            mantissa.div_ceil(10)
+        } else {
+            mantissa / 10
+        };
         exponent += 1;
     }
     if mantissa == 0 || exponent > MAX_REVERSE_PRICE_EXPONENT as i32 {
@@ -476,10 +516,21 @@ struct Placer<'a> {
 
 impl Placer<'_> {
     fn level_order(&self, level: &Level) -> PlaceOrderParams {
-        self.reverse(level.base_atoms, level.price_mantissa, level.price_exponent, level.is_bid == 1)
+        self.reverse(
+            level.base_atoms,
+            level.price_mantissa,
+            level.price_exponent,
+            level.is_bid == 1,
+        )
     }
 
-    fn reverse(&self, base_atoms: u64, mantissa: u32, exponent: i8, is_bid: bool) -> PlaceOrderParams {
+    fn reverse(
+        &self,
+        base_atoms: u64,
+        mantissa: u32,
+        exponent: i8,
+        is_bid: bool,
+    ) -> PlaceOrderParams {
         PlaceOrderParams::new(
             base_atoms,
             mantissa,
@@ -532,10 +583,7 @@ impl Placer<'_> {
 }
 
 /// Marks the lock READY once every level is written and the ladder is sound.
-fn finish_writing_if_complete(
-    lock: &AccountView,
-    header: &mut LockHeader,
-) -> ProgramResult {
+fn finish_writing_if_complete(lock: &AccountView, header: &mut LockHeader) -> ProgramResult {
     if header.levels_written == header.num_levels {
         let levels: Vec<Level> = read_levels(lock, header)?;
         validate_ladder(&levels)?;
@@ -544,8 +592,13 @@ fn finish_writing_if_complete(
         // valid reverse order price (it isn't at the extremes of the range).
         for level in &levels {
             require(
-                flip_price(level.price_mantissa, level.price_exponent, level.is_bid == 1, header.spread)
-                    .is_some(),
+                flip_price(
+                    level.price_mantissa,
+                    level.price_exponent,
+                    level.is_bid == 1,
+                    header.spread,
+                )
+                .is_some(),
                 LockError::InvalidLevel,
             )?;
         }
@@ -650,7 +703,13 @@ pub fn process_create_lock(
         system_program,
         program_id,
         lock_account_size(params.num_levels),
-        &[b"lock", market.pubkey().as_ref(), creator.pubkey().as_ref(), &lock_id_le, &[bump]],
+        &[
+            b"lock",
+            market.pubkey().as_ref(),
+            creator.pubkey().as_ref(),
+            &lock_id_le,
+            &[bump],
+        ],
     )?;
 
     let mut header: LockHeader = LockHeader {
@@ -702,8 +761,8 @@ pub fn process_write_levels(
     accounts: &[AccountView],
     data: &[u8],
 ) -> ProgramResult {
-    let params: WriteLevelsParams =
-        WriteLevelsParams::try_from_slice(data).map_err(|_| ProgramError::InvalidInstructionData)?;
+    let params: WriteLevelsParams = WriteLevelsParams::try_from_slice(data)
+        .map_err(|_| ProgramError::InvalidInstructionData)?;
     let creator: &AccountView = account(accounts, 0)?;
     let lock: &AccountView = account(accounts, 1)?;
 
@@ -769,11 +828,20 @@ pub fn process_fund(program_id: &Pubkey, accounts: &[AccountView]) -> ProgramRes
     check_key(quote_token_program, &quote.program)?;
 
     let epoch: u64 = Clock::get()?.epoch;
-    let base_balance: u64 =
-        vault_token_balance(vault_base_token, &header.base_mint, &header.vault, &base.program)?;
+    let base_balance: u64 = vault_token_balance(
+        vault_base_token,
+        &header.base_mint,
+        &header.vault,
+        &base.program,
+    )?;
     // The quote token account is only read (and deposited) when bids need it.
     let quote_balance: u64 = if quote_needed > 0 {
-        vault_token_balance(vault_quote_token, &header.quote_mint, &header.vault, &quote.program)?
+        vault_token_balance(
+            vault_quote_token,
+            &header.quote_mint,
+            &header.vault,
+            &quote.program,
+        )?
     } else {
         0
     };
@@ -809,7 +877,14 @@ pub fn process_fund(program_id: &Pubkey, accounts: &[AccountView]) -> ProgramRes
                 base.program,
                 None,
             ),
-            &[vault, market, vault_base_token, market_base_vault, base_token_program, base_mint],
+            &[
+                vault,
+                market,
+                vault_base_token,
+                market_base_vault,
+                base_token_program,
+                base_mint,
+            ],
             signer_seeds,
         )?;
     }
@@ -824,7 +899,14 @@ pub fn process_fund(program_id: &Pubkey, accounts: &[AccountView]) -> ProgramRes
                 quote.program,
                 None,
             ),
-            &[vault, market, vault_quote_token, market_quote_vault, quote_token_program, quote_mint],
+            &[
+                vault,
+                market,
+                vault_quote_token,
+                market_quote_vault,
+                quote_token_program,
+                quote_mint,
+            ],
             signer_seeds,
         )?;
     }
@@ -859,8 +941,8 @@ pub fn process_place_levels(
     accounts: &[AccountView],
     data: &[u8],
 ) -> ProgramResult {
-    let params: PlaceLevelsParams =
-        PlaceLevelsParams::try_from_slice(data).map_err(|_| ProgramError::InvalidInstructionData)?;
+    let params: PlaceLevelsParams = PlaceLevelsParams::try_from_slice(data)
+        .map_err(|_| ProgramError::InvalidInstructionData)?;
     let lock: &AccountView = account(accounts, 0)?;
     let vault: &AccountView = account(accounts, 1)?;
     let market: &AccountView = account(accounts, 2)?;
@@ -965,8 +1047,9 @@ pub fn process_place_levels(
             while next < queue.len() && next <= MAX_FLIP_CORRECTIONS as usize {
                 let (size, mantissa, exponent, is_bid) = queue[next];
                 next += 1;
-                let price = QuoteAtomsPerBaseAtom::try_from_mantissa_and_exponent(mantissa, exponent)
-                    .map_err(|_| LockError::InvalidLevel)?;
+                let price =
+                    QuoteAtomsPerBaseAtom::try_from_mantissa_and_exponent(mantissa, exponent)
+                        .map_err(|_| LockError::InvalidLevel)?;
                 let (base_before, quote_before) = vault_free(market, vault)?;
                 place.orders(vec![place.reverse(size, mantissa, exponent, is_bid)])?;
                 let (base_after, quote_after) = vault_free(market, vault)?;
@@ -979,7 +1062,9 @@ pub fn process_place_levels(
                     }
                     // Quote the bid didn't spend (it filled below its price):
                     // more bid at the same price.
-                    let budget: u64 = price.checked_quote_for_base(BaseAtoms::new(size), true)?.as_u64();
+                    let budget: u64 = price
+                        .checked_quote_for_base(BaseAtoms::new(size), true)?
+                        .as_u64();
                     let debited: u64 = quote_before.saturating_sub(quote_after);
                     let saved: u64 = budget.saturating_sub(debited);
                     if saved > 0 {

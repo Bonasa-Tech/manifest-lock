@@ -56,8 +56,6 @@ pub fn process_instruction(
             }
             processor::process_fund(program_id, accounts)
         }
-        LockInstruction::PlaceLevels => {
-            processor::process_place_levels(program_id, accounts, data)
-        }
+        LockInstruction::PlaceLevels => processor::process_place_levels(program_id, accounts, data),
     }
 }
