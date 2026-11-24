@@ -909,8 +909,21 @@ async fn fuzz_random_ladders_place_exactly_the_stored_levels() {
 
         let base_needed: u64 = levels.iter().filter(|l| !l.is_bid).map(|l| l.base_atoms).sum();
         // Fund with a random surplus on top of what the ladder needs.
-        let base = base_needed + rng.range(0, 1_000);
-        let quote = quote_needed(&levels) + rng.range(0, 1_000);
+        let base = base_needed + if rng.chance(50) { 0 } else { rng.range(1, 1_000) };
+        // Exactly what the program requires (Manifest's own rounding), with a
+        // random surplus only half the time, so the exact edge is exercised.
+        let exact_quote: u64 = levels
+            .iter()
+            .filter(|l| l.is_bid)
+            .map(|l| {
+                QuoteAtomsPerBaseAtom::try_from_mantissa_and_exponent(l.price_mantissa, l.price_exponent)
+                    .unwrap()
+                    .checked_quote_for_base(manifest::quantities::BaseAtoms::new(l.base_atoms), true)
+                    .unwrap()
+                    .as_u64()
+            })
+            .sum();
+        let quote = exact_quote + if rng.chance(50) { 0 } else { rng.range(1, 1_000) };
         let (result, _, _) = fund(&mut env, &lock, &vault, base, quote).await;
         result.unwrap();
         let h = header(&mut env.ctx, &lock).await;
@@ -1109,4 +1122,75 @@ async fn fuzz_attacker_instructions_change_nothing() {
         "market token vaults changed"
     );
     println!("attacker transactions: {attempts}, landed: {landed}");
+}
+
+/// Only the creator may make the first placement right after funding, so a
+/// dev buy in the creator's first placement can't be front-run by someone
+/// placing the levels first. After the window, anyone may.
+#[tokio::test]
+async fn first_placement_is_reserved_for_the_creator() {
+    let mut env = setup().await;
+    let (lock, _, _, _) = create_and_fund(&mut env, 1, asks(30, 1_000_000)).await;
+
+    let stranger = Keypair::new();
+    let payer = env.ctx.payer.pubkey();
+    send(
+        &mut env.ctx,
+        &[solana_system_interface::instruction::transfer(&payer, &stranger.pubkey(), 1_000_000_000)],
+        &[],
+    )
+    .await
+    .unwrap();
+    let blockhash = env.ctx.banks_client.get_latest_blockhash().await.unwrap();
+    let tx = Transaction::new_signed_with_payer(
+        &[place_levels_instruction(&lock, &env.market, &stranger.pubkey(), 5)],
+        Some(&stranger.pubkey()),
+        &[&stranger],
+        blockhash,
+    );
+    let err = env.ctx.banks_client.process_transaction(tx).await.unwrap_err();
+    assert_eq!(custom_error(err), LockError::NotCreator as u32);
+
+    // The creator can.
+    send(&mut env.ctx, &[place_levels_instruction(&lock, &env.market, &env.creator.pubkey(), 5)], &[&env.creator])
+        .await
+        .unwrap();
+    // After the first placement, anyone may continue.
+    let blockhash = env.ctx.banks_client.get_latest_blockhash().await.unwrap();
+    let tx = Transaction::new_signed_with_payer(
+        &[place_levels_instruction(&lock, &env.market, &stranger.pubkey(), 5)],
+        Some(&stranger.pubkey()),
+        &[&stranger],
+        blockhash,
+    );
+    env.ctx.banks_client.process_transaction(tx).await.unwrap();
+    assert_eq!(header(&mut env.ctx, &lock).await.levels_placed, 10);
+}
+
+/// If the creator funds and walks away, anyone can place after the window.
+#[tokio::test]
+async fn anyone_places_after_the_creator_window() {
+    let mut env = setup().await;
+    let (lock, _, _, _) = create_and_fund(&mut env, 1, asks(5, 1_000_000)).await;
+    let funded = header(&mut env.ctx, &lock).await.funded_slot;
+    env.ctx.warp_to_slot(funded + manifest_lock::processor::CREATOR_FIRST_PLACE_SLOTS + 2).unwrap();
+
+    let stranger = Keypair::new();
+    let payer = env.ctx.payer.pubkey();
+    send(
+        &mut env.ctx,
+        &[solana_system_interface::instruction::transfer(&payer, &stranger.pubkey(), 1_000_000_000)],
+        &[],
+    )
+    .await
+    .unwrap();
+    let blockhash = env.ctx.banks_client.get_latest_blockhash().await.unwrap();
+    let tx = Transaction::new_signed_with_payer(
+        &[place_levels_instruction(&lock, &env.market, &stranger.pubkey(), 5)],
+        Some(&stranger.pubkey()),
+        &[&stranger],
+        blockhash,
+    );
+    env.ctx.banks_client.process_transaction(tx).await.unwrap();
+    assert_eq!(header(&mut env.ctx, &lock).await.status, status::SEALED);
 }

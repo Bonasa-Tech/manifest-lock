@@ -73,6 +73,10 @@ use crate::{
 /// before raising.
 pub const MAX_LEVELS_PER_PLACE: u8 = 25;
 
+/// Slots after funding (~60s) during which only the creator may make the
+/// first placement.
+pub const CREATOR_FIRST_PLACE_SLOTS: u64 = 150;
+
 /// Free blocks Manifest's BatchUpdate keeps in reserve (it replenishes the
 /// free list toward this many after placing, charging the trader).
 const MANIFEST_FREE_BLOCK_RESERVE: u32 = 5;
@@ -728,6 +732,15 @@ pub fn process_place_levels(
     require(*market.pubkey() == header.market, LockError::InvalidMarket)?;
     check_key(system_program, &solana_system_interface::program::ID)?;
     check_key(manifest_program, &manifest::ID)?;
+    // The first placement opens the book. Only the creator may make it for a
+    // short while after funding, so a dev buy sent in the same transaction
+    // lands before anyone else can trade (otherwise a bot could place the
+    // levels itself the moment Fund lands and buy first). After the window
+    // anyone may, so a lock can't be left unplaced if the creator vanishes.
+    if header.levels_placed == 0 && *payer.pubkey() != header.creator {
+        let open_from: u64 = header.funded_slot.saturating_add(CREATOR_FIRST_PLACE_SLOTS);
+        require(Clock::get()?.slot > open_from, LockError::NotCreator)?;
+    }
     let remaining: u16 = header.num_levels - header.levels_placed;
     require(
         params.count >= 1

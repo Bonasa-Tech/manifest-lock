@@ -47,6 +47,13 @@ the creator) and `PlaceLevels` (paid by its payer) first send Manifest's
 permissionless `Expand` when the market is short. Clients don't need to
 pre-expand, and someone using up a market's free blocks can't stall a lock.
 
+**First placement.** `PlaceLevels` is permissionless, but the *first* one
+(which opens the book) is reserved for the creator for 150 slots (~60s) after
+`Fund`. Launchbook sends the creator's dev buy in that same transaction, so
+without the window a bot could place the levels itself the moment `Fund`
+landed and buy first. After the window anyone may place, so a lock can't be
+left unplaced if its creator disappears.
+
 **Residual trust:** the Manifest program's upgrade authority could change
 Manifest itself, as for every Manifest market. Until this program is
 deployed `--final`, its own upgrade authority (the Manifest multisig) could too.
@@ -66,7 +73,7 @@ Check the program's upgrade authority on chain.
 | 0 | `CreateLock { lock_id, spread, num_levels, levels }` | creator | WRITING, or READY if all levels were given |
 | 1 | `WriteLevels { start, levels }` (more levels, before funding) | creator | READY once all are written |
 | 2 | `Fund` (claim seat, deposit **all** of the vault's token balances) | creator | LOCKED |
-| 3 | `PlaceLevels { count ≤ 25 }` (accounts: lock, vault, market, system, Manifest, payer) | **anyone** (the payer covers Manifest's fee) | SEALED after the last level |
+| 3 | `PlaceLevels { count ≤ 25 }` (accounts: lock, vault, market, system, Manifest, payer) | **anyone** (the payer covers Manifest's fee); the first one is the creator's for ~60s after funding | SEALED after the last level |
 
 `Fund` refuses a ladder the vault can't pay for (after any transfer fee), and
 a ladder where any bid is priced at or above any ask. Clients send the token
