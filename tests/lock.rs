@@ -2171,6 +2171,22 @@ fn assert_exit_kept(before: u64, after: u64, what: &str) {
     );
 }
 
+/// Removes the base mint's authority (tests mint with the creator as
+/// authority): sweeps refuse while more supply could be minted.
+async fn revoke_mint_authority(env: &mut Env) {
+    let creator = env.creator.pubkey();
+    let ix = spl_token::instruction::set_authority(
+        &env.base_program,
+        &env.base_mint,
+        None,
+        spl_token::instruction::AuthorityType::MintTokens,
+        &creator,
+        &[],
+    )
+    .unwrap();
+    send(&mut env.ctx, &[ix], &[]).await.unwrap();
+}
+
 /// Sweeps until there's nothing left; returns the number of successful calls.
 async fn sweep_all(env: &mut Env, lock: &Pubkey, a: &SweepAccounts) -> u32 {
     for calls in 0..50 {
@@ -2338,6 +2354,7 @@ async fn sweep_keeps_every_holders_exit() {
     let mut env = setup().await;
     let (lock, vault, _, _) = create_and_fund(&mut env, 1, asks(10, 1_000_000)).await;
     let accounts = sweep_accounts(&mut env, &vault).await;
+    revoke_mint_authority(&mut env).await;
 
     // Sealed but nothing traded: no bids, nothing to sweep.
     place_all(&mut env, &lock).await;
@@ -2420,6 +2437,7 @@ async fn sweep_after_a_round_trip_pays_the_spread() {
     let mut env = setup().await;
     let (lock, vault, _, _) = create_and_fund(&mut env, 1, asks(10, 1_000_000)).await;
     let accounts = sweep_accounts(&mut env, &vault).await;
+    revoke_mint_authority(&mut env).await;
     place_all(&mut env, &lock).await;
     let t = trader(&mut env, 10_000_000).await;
     swap(&mut env, &t, false, 5_000_000).await;
@@ -2451,6 +2469,7 @@ async fn sweep_works_through_many_bids() {
     let mut env = setup().await;
     let (lock, vault, _, _) = create_and_fund(&mut env, 1, asks(60, 100_000)).await;
     let accounts = sweep_accounts(&mut env, &vault).await;
+    revoke_mint_authority(&mut env).await;
     place_all(&mut env, &lock).await;
     let t = trader(&mut env, 1_000_000_000).await;
     swap(&mut env, &t, false, 100_000_000).await;
@@ -2511,6 +2530,27 @@ async fn sweep_refuses_bad_accounts() {
     assert_eq!(custom_error(err), LockError::NotSweeper as u32);
 }
 
+/// While the base mint can still mint, nothing is surplus: future supply
+/// could sell into the floor. Once the authority is revoked, sweeps work.
+#[tokio::test]
+async fn sweep_waits_for_the_mint_authority_to_go() {
+    let mut env = setup().await;
+    let (lock, vault, _, _) = create_and_fund(&mut env, 1, asks(10, 1_000_000)).await;
+    let accounts = sweep_accounts(&mut env, &vault).await;
+    place_all(&mut env, &lock).await;
+    let t = trader(&mut env, 10_000_000).await;
+    swap(&mut env, &t, false, 5_000_000).await;
+    let bought = token_balance(&mut env.ctx, &t.base).await;
+    swap(&mut env, &t, true, bought).await;
+
+    let err = sweep(&mut env, &lock, &accounts).await.unwrap_err();
+    assert_eq!(custom_error(err), LockError::MintAuthorityLive as u32);
+
+    revoke_mint_authority(&mut env).await;
+    assert!(sweep_all(&mut env, &lock, &accounts).await >= 1);
+    assert!(token_balance(&mut env.ctx, &accounts.creator_quote).await > 0);
+}
+
 /// A ladder with bid levels: the quote the creator locked as a floor is
 /// never surplus. With nothing circulating, a sweep finds nothing; after
 /// heavy two-way trading it pays out only what trading added, and the lock
@@ -2522,6 +2562,7 @@ async fn sweep_keeps_the_creators_floor() {
     levels.extend(bids(5, 1_000_000));
     let (lock, vault, _, _) = create_and_fund(&mut env, 1, levels).await;
     let accounts = sweep_accounts(&mut env, &vault).await;
+    revoke_mint_authority(&mut env).await;
     place_all(&mut env, &lock).await;
     let reserve = header(&mut env.ctx, &lock).await.quote_locked;
     assert!(reserve > 0);
@@ -2608,6 +2649,8 @@ async fn fuzz_sweeps_never_reduce_what_holders_can_exit_for() {
             );
             send(&mut env.ctx, &[ix], &[]).await.unwrap();
         }
+        // Sweeps need a fixed supply: no more minting from here.
+        revoke_mint_authority(&mut env).await;
         let mut holders = vec![fee_holder];
         for _ in 0..3 {
             holders.push(trader(&mut env, 1_000_000_000).await);
@@ -2696,6 +2739,7 @@ async fn sweep_token_2022_quote() {
         let mut env = setup_with(MintKind::Classic, MintKind::Token2022(quote)).await;
         let (lock, vault, _, _) = create_and_fund(&mut env, 1, asks(10, 1_000_000)).await;
         let accounts = sweep_accounts(&mut env, &vault).await;
+        revoke_mint_authority(&mut env).await;
         place_all(&mut env, &lock).await;
         let t = trader(&mut env, 10_000_000).await;
         swap(&mut env, &t, false, 5_000_000).await;

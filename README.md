@@ -45,7 +45,10 @@ The quote locked at funding (`quote_locked`: a ladder's bid levels, plus any
 surplus deposited) is the creator's floor and is never surplus: a sweep
 always leaves at least that much quote in the lock. It's an amount, not a
 set of prices; the floor's bids move as they fill and flip, as they always
-do.
+do. It also refuses while the base mint still has a mint
+authority (checked at sweep time; error 19): supply that could still be
+minted could sell into the floor, so no bid is provably surplus until the
+authority is revoked.
 
 1. Circulating supply = the mint's supply minus the lock's own base (free in
    its seat or offered in its asks). The fee wallet's launch share, every

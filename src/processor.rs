@@ -1207,8 +1207,9 @@ pub fn process_place_levels(
 
 // ---- Sweep ----------------------------------------------------------------
 
-/// Supply and decimals of a classic SPL Token or Token-2022 mint.
-fn mint_supply_and_decimals(mint: &AccountView) -> Result<(u64, u8), ProgramError> {
+/// Supply, decimals and whether a mint authority is set, for a classic SPL
+/// Token or Token-2022 mint.
+fn mint_supply_and_decimals(mint: &AccountView) -> Result<(u64, u8, bool), ProgramError> {
     let program: Pubkey = mint.owner_pubkey();
     let data = mint.try_borrow()?;
     if program == spl_token::ID {
@@ -1219,6 +1220,7 @@ fn mint_supply_and_decimals(mint: &AccountView) -> Result<(u64, u8), ProgramErro
         return Ok((
             u64::from_le_bytes(data[36..44].try_into().unwrap()),
             data[44],
+            data[0..4] != [0, 0, 0, 0],
         ));
     }
     require(
@@ -1228,7 +1230,11 @@ fn mint_supply_and_decimals(mint: &AccountView) -> Result<(u64, u8), ProgramErro
     let state =
         StateWithExtensions::<Mint2022>::unpack(&data).map_err(|_| LockError::InvalidMint)?;
     require(state.base.is_initialized, LockError::InvalidMint)?;
-    Ok((state.base.supply, state.base.decimals))
+    Ok((
+        state.base.supply,
+        state.base.decimals,
+        state.base.mint_authority.is_some(),
+    ))
 }
 
 /// (mint, owner, amount) of an initialized token account under `program`.
@@ -1277,7 +1283,7 @@ fn price_at_or_above(price: QuoteAtomsPerBaseAtom) -> Option<(u32, i8)> {
 
 /// Pays out quote the lock's bids can never need, half to the creator and
 /// half to `FEE_WALLET`. Only those two may send it, at any time after
-/// sealing.
+/// sealing, and only once the base mint has no mint authority.
 ///
 /// Two things are kept. Holders: every base atom outside the lock could be
 /// sold into the lock's bids, best price first, filling the vault's highest
@@ -1342,8 +1348,14 @@ pub fn process_sweep(program_id: &Pubkey, accounts: &[AccountView]) -> ProgramRe
         LockError::InvalidTokenAccount,
     )?;
 
-    let (supply, _) = mint_supply_and_decimals(base_mint)?;
-    let (_, quote_decimals) = mint_supply_and_decimals(quote_mint)?;
+    // While the base mint can still mint, supply has no ceiling: tokens
+    // minted later could sell into the floor, and the surplus a sweep would
+    // take is what would otherwise absorb them. So nothing is surplus until
+    // the authority is gone (checked now, not at funding: revoking later
+    // makes a lock sweepable).
+    let (supply, _, mintable) = mint_supply_and_decimals(base_mint)?;
+    require(!mintable, LockError::MintAuthorityLive)?;
+    let (_, quote_decimals, _) = mint_supply_and_decimals(quote_mint)?;
 
     // The creator's own floor: quote deposited at funding stays locked. The
     // kept bids (and, if they fall short, free quote) always hold at least

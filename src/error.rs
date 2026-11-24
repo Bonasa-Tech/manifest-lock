@@ -28,6 +28,9 @@ pub enum LockError {
     InvalidRecipient = 17,
     /// Only the lock's creator or `FEE_WALLET` may send `Sweep`.
     NotSweeper = 18,
+    /// `Sweep` refuses while the base mint can still mint: future supply
+    /// could sell into the floor, so no bid is provably surplus.
+    MintAuthorityLive = 19,
 }
 
 impl From<LockError> for ProgramError {
