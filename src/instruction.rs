@@ -1,7 +1,8 @@
 //! Instructions. Data is a one byte tag followed by the Borsh params.
 //!
 //! There are exactly five. Only `Sweep` moves funds out of the seat, and only
-//! quote the lock's bids can never need (see `process_sweep`):
+//! quote the lock's bids can never need, for asks-only ladders (see
+//! `process_sweep`):
 //!
 //! | tag | name          | who        | does                                         |
 //! |-----|---------------|------------|----------------------------------------------|
@@ -9,7 +10,7 @@
 //! | 1   | WriteLevels   | creator    | writes more levels (before funding only)     |
 //! | 2   | Fund          | creator    | claims the vault's seat, deposits everything |
 //! | 3   | PlaceLevels   | anyone     | places the next stored levels                |
-//! | 4   | Sweep         | anyone     | pays out excess bids: half creator, half fee |
+//! | 4   | Sweep         | creator or fee wallet | pays out surplus bids: half each |
 
 use borsh::{BorshDeserialize, BorshSerialize};
 use solana_program::{
@@ -73,6 +74,8 @@ pub enum LockInstruction {
     /// 9. `[]` quote mint's token program
     /// 10. `[]` system program
     /// 11. `[]` Manifest program
+    /// 12. `[writable, signer]` caller: the lock's creator or `FEE_WALLET`;
+    ///     pays Manifest's fee when a bid is trimmed and re-placed
     Sweep = 4,
 }
 
@@ -243,6 +246,7 @@ pub fn sweep_instruction(
     creator_quote_token: &Pubkey,
     fee_wallet_quote_token: &Pubkey,
     quote_token_program: &Pubkey,
+    caller: &Pubkey,
 ) -> Instruction {
     let (vault, _) = get_vault_address(lock);
     let (market_quote_vault, _) = manifest::validation::get_vault_address(market, quote_mint);
@@ -261,6 +265,7 @@ pub fn sweep_instruction(
             AccountMeta::new_readonly(*quote_token_program, false),
             AccountMeta::new_readonly(solana_system_interface::program::ID, false),
             AccountMeta::new_readonly(manifest::ID, false),
+            AccountMeta::new(*caller, true),
         ],
         data: vec![LockInstruction::Sweep as u8],
     }

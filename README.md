@@ -27,7 +27,7 @@ instruction builders (`src/processor.rs`):
 | `ClaimSeat` | `Fund` | the vault takes its seat |
 | `Deposit` | `Fund` | tokens move **into** the seat |
 | `BatchUpdate`, no cancels | `PlaceLevels` | stored levels are placed |
-| `BatchUpdate`, cancels only, no orders | `Sweep` | surplus bids (only) are cancelled |
+| `BatchUpdate`, cancels + at most one re-placed bid | `Sweep` | surplus bids are cancelled; the bid where cover runs out is trimmed |
 | `Withdraw` (quote) | `Sweep` | idle quote moves to the vault's quote account |
 | `TransferChecked` ×2 (quote) | `Sweep` | half to the creator, half to the fee wallet |
 
@@ -38,27 +38,33 @@ against its orders, or as surplus quote through `Sweep`.
 
 **Sweep.** Every fill of a lock's order flips into a new reverse order, so
 the lock keeps the spread: over time its floor bids grow beyond what the
-tokens outside the lock could ever fill. `Sweep` (permissionless, any time
-after sealing) pays out that surplus and nothing else:
+tokens outside the lock could ever fill. `Sweep` pays out that surplus and
+nothing else. It can be sent at any time after sealing, only by the lock's
+creator or `FEE_WALLET` (`LBKQ5db8PtZD9SiMqa5khZTCUo6fUKXtTtV7TCCuWiv`),
+and only for asks-only ladders: a ladder with bid levels locked the creator's
+own quote as a floor, which is never surplus. In an asks-only lock every
+quote atom came from buyers (or was sent to it).
 
 1. Circulating supply = the mint's supply minus the lock's own base (free in
    its seat or offered in its asks). The fee wallet's launch share, every
    holder and every other order on the market count as circulating.
 2. Walking the vault's bids best price first, it keeps bids until they add up
-   to the circulating supply (a bid partly needed is kept whole), and cancels
-   the ones below: lowest first, up to 24 per call (the `Swept` event's
-   `more` says to call again).
-3. It withdraws all free quote in the seat (those bids, plus rounding dust or
-   funding surplus no order can use) and sends half to the creator's and half
-   to `FEE_WALLET`'s (`LBKQ5db8PtZD9SiMqa5khZTCUo6fUKXtTtV7TCCuWiv`) quote
-   accounts. No other destination is accepted.
+   to the circulating supply. The bid where that runs out is trimmed to just
+   the part needed: cancelled and re-placed as the same reverse order at its
+   price, rounded up to the nearest price Manifest can rest (under one part
+   in 10^8 above; skipped if that would reach the best ask). Bids below are
+   cancelled, lowest first, up to 24 per call (the `Swept` event's `more`
+   says to call again).
+3. It withdraws all free quote in the seat (the cancelled and trimmed bids,
+   plus rounding dust or funding surplus no order can use) and sends half to
+   the creator's and half to the fee wallet's quote accounts, whatever the
+   quote token is. No other destination is accepted.
 
-Selling the entire circulating supply into the lock fills exactly the same
-bids at the same prices before and after a sweep, so no holder's exit
-changes; asks are never touched and base never leaves. Surplus builds up
-through volume while tokens leave circulation for good (burns, lost keys) or
-come back to the lock's asks. Because bids are only cut whole, a sweep finds
-nothing until the surplus exceeds the lowest needed bid. Fuzzed in
+Selling the entire circulating supply into the lock fills the same bids at
+the same prices before and after a sweep (the trimmed one a hair higher), so
+no holder's exit gets worse; asks are never touched and base never leaves.
+Surplus builds up with volume (about the spread on each round trip) and as
+tokens leave circulation for good. Fuzzed in
 `fuzz_sweeps_never_reduce_what_holders_can_exit_for`.
 
 **Manifest's reverse-order fee.** Manifest charges the trader of a
@@ -122,7 +128,7 @@ Check the program's upgrade authority on chain.
 | 1 | `WriteLevels { start, levels }` (more levels, before funding) | creator | READY once all are written |
 | 2 | `Fund` (claim seat, deposit **all** of the vault's token balances) | creator | LOCKED |
 | 3 | `PlaceLevels { count ≤ 25 }` (accounts: lock, vault, market, system, Manifest, payer) | **anyone** (the payer covers Manifest's fee); the first one is the creator's for 150 slots (~30s) after funding | SEALED after the last level |
-| 4 | `Sweep` (accounts: lock, vault, market, base mint, quote mint, vault's quote account, market quote vault, creator's and fee wallet's quote accounts, quote token program, system, Manifest) | **anyone** | SEALED (unchanged) |
+| 4 | `Sweep` (accounts: lock, vault, market, base mint, quote mint, vault's quote account, market quote vault, creator's and fee wallet's quote accounts, quote token program, system, Manifest, caller) | creator or fee wallet (asks-only ladders) | SEALED (unchanged) |
 
 `Fund` refuses a ladder the vault can't pay for (after any transfer fee), and
 a ladder where any bid is priced at or above any ask. Clients send the token

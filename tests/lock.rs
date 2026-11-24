@@ -2120,20 +2120,31 @@ async fn sweep_accounts(env: &mut Env, vault: &Pubkey) -> SweepAccounts {
 }
 
 async fn sweep(env: &mut Env, lock: &Pubkey, a: &SweepAccounts) -> Result<(), BanksClientError> {
-    // Anyone may sweep: a fresh caller with no relation to the lock.
-    let caller = Keypair::new();
+    let creator = env.creator.insecure_clone();
+    sweep_as(env, lock, a, &creator).await
+}
+
+/// Sweep sent and paid for by `caller`.
+async fn sweep_as(
+    env: &mut Env,
+    lock: &Pubkey,
+    a: &SweepAccounts,
+    caller: &Keypair,
+) -> Result<(), BanksClientError> {
     let payer = env.ctx.payer.pubkey();
-    send(
-        &mut env.ctx,
-        &[solana_system_interface::instruction::transfer(
-            &payer,
-            &caller.pubkey(),
-            100_000_000,
-        )],
-        &[],
-    )
-    .await
-    .unwrap();
+    if caller.pubkey() != payer {
+        send(
+            &mut env.ctx,
+            &[solana_system_interface::instruction::transfer(
+                &payer,
+                &caller.pubkey(),
+                100_000_000,
+            )],
+            &[],
+        )
+        .await
+        .unwrap();
+    }
     let ix = sweep_instruction(
         lock,
         &env.market,
@@ -2143,11 +2154,21 @@ async fn sweep(env: &mut Env, lock: &Pubkey, a: &SweepAccounts) -> Result<(), Ba
         &a.creator_quote,
         &a.fee_quote,
         &env.quote_program,
+        &caller.pubkey(),
     );
     let blockhash = env.ctx.banks_client.get_latest_blockhash().await.unwrap();
     let tx =
-        Transaction::new_signed_with_payer(&[ix], Some(&caller.pubkey()), &[&caller], blockhash);
+        Transaction::new_signed_with_payer(&[ix], Some(&caller.pubkey()), &[caller], blockhash);
     env.ctx.banks_client.process_transaction(tx).await
+}
+
+/// A sweep may leave holders' exit unchanged or a hair better (the trimmed
+/// bid is re-placed at its price rounded up), never worse.
+fn assert_exit_kept(before: u64, after: u64, what: &str) {
+    assert!(
+        after >= before && after <= before + before / 10_000_000 + 2,
+        "{what}: exit {before} -> {after}"
+    );
 }
 
 /// Sweeps until there's nothing left; returns the number of successful calls.
@@ -2292,9 +2313,9 @@ async fn vault_asks(env: &mut Env, vault: &Pubkey) -> Vec<(bool, u64, QuoteAtoms
         .collect()
 }
 
-/// The core promise: a sweep never changes what the circulating supply can
-/// sell into the lock for, never touches asks, and splits what it takes
-/// 50/50. A holder then sells everything at the pre-sweep exit value.
+/// The core promise: a sweep never makes what the circulating supply can
+/// sell into the lock for worse, never touches asks, and splits what it
+/// takes 50/50. A holder then sells everything at the pre-sweep exit value.
 #[tokio::test]
 async fn sweep_keeps_every_holders_exit() {
     let mut env = setup().await;
@@ -2306,66 +2327,72 @@ async fn sweep_keeps_every_holders_exit() {
     let err = sweep(&mut env, &lock, &accounts).await.unwrap_err();
     assert_eq!(custom_error(err), LockError::NothingToSweep as u32);
 
-    // Buy ~6 levels: each fill flips into a floor bid. Selling back can't
-    // make bids surplus (they shrink with the sales), but supply that leaves
-    // for good does: burn half, and the lower bids are now unreachable.
+    // Buy ~6 levels: each fill flips into a floor bid one spread lower,
+    // holding the whole purchase price, so the bids buy back ~1% more than
+    // was sold. Selling some back keeps that surplus; burning (supply gone
+    // for good) adds more.
     let t = trader(&mut env, 10_000_000).await;
     swap(&mut env, &t, false, 6_500_000).await;
     let bought = token_balance(&mut env.ctx, &t.base).await;
-    // Selling some back first leaves no surplus bids, every one is needed;
-    // a sweep finds only rounding dust in the seat.
     swap(&mut env, &t, true, bought / 10).await;
-    let orders_before = vault_orders(&load_market(&mut env.ctx, &env.market).await, &vault);
-    sweep_all(&mut env, &lock, &accounts).await;
-    let dust = token_balance(&mut env.ctx, &accounts.creator_quote).await
-        + token_balance(&mut env.ctx, &accounts.fee_quote).await;
-    assert!(dust < 10, "swept {dust} with no surplus bids");
-    assert_eq!(
-        vault_orders(&load_market(&mut env.ctx, &env.market).await, &vault),
-        orders_before
-    );
-    let left = token_balance(&mut env.ctx, &t.base).await;
-    burn(&mut env, &t, left / 2).await;
+    let mut paid: u64 = 0;
+    for step in ["after a partial sell-back", "after a burn"] {
+        if step == "after a burn" {
+            let left = token_balance(&mut env.ctx, &t.base).await;
+            burn(&mut env, &t, left / 2).await;
+        }
+        let held = circulating(&mut env, &vault).await;
+        assert_eq!(held, token_balance(&mut env.ctx, &t.base).await);
+        let before = load_market(&mut env.ctx, &env.market).await;
+        let exit_before = exit_value(&before, &vault, held);
+        let asks_before = vault_asks(&mut env, &vault).await;
 
-    let held = circulating(&mut env, &vault).await;
-    assert_eq!(held, left - left / 2);
-    let before = load_market(&mut env.ctx, &env.market).await;
-    let exit_before = exit_value(&before, &vault, held);
-    let asks_before = vault_asks(&mut env, &vault).await;
+        assert!(
+            sweep_all(&mut env, &lock, &accounts).await >= 1,
+            "{step}: nothing swept"
+        );
 
-    assert_eq!(sweep_all(&mut env, &lock, &accounts).await, 1);
+        let after = load_market(&mut env.ctx, &env.market).await;
+        assert_exit_kept(exit_before, exit_value(&after, &vault, held), step);
+        assert_eq!(
+            vault_asks(&mut env, &vault).await,
+            asks_before,
+            "{step}: asks touched"
+        );
+        // The bids left cover the circulating supply and no more (to the atom).
+        let bid_base: u64 = vault_orders(&after, &vault)
+            .iter()
+            .filter(|o| o.0)
+            .map(|o| o.1)
+            .sum();
+        assert_eq!(
+            bid_base, held,
+            "{step}: bids should cover exactly what circulates"
+        );
+        let to_creator = token_balance(&mut env.ctx, &accounts.creator_quote).await;
+        let to_fee = token_balance(&mut env.ctx, &accounts.fee_quote).await;
+        assert!(
+            to_fee == to_creator || to_fee == to_creator + 1,
+            "{step}: split"
+        );
+        assert!(to_creator + to_fee > paid, "{step}: nothing paid");
+        paid = to_creator + to_fee;
+        let (_, free_quote) = after.get_trader_balance(&vault);
+        assert_eq!(free_quote.as_u64(), 0);
+        assert_eq!(token_balance(&mut env.ctx, &accounts.vault_quote).await, 0);
+        println!("{step}: swept {paid} in total with {held} base circulating");
+    }
 
-    let after = load_market(&mut env.ctx, &env.market).await;
-    assert_eq!(
-        exit_value(&after, &vault, held),
-        exit_before,
-        "exit changed"
-    );
-    assert_eq!(
-        vault_asks(&mut env, &vault).await,
-        asks_before,
-        "asks touched"
-    );
-    let to_creator = token_balance(&mut env.ctx, &accounts.creator_quote).await - dust / 2;
-    let to_fee = token_balance(&mut env.ctx, &accounts.fee_quote).await - (dust - dust / 2);
-    assert!(to_creator > 0, "nothing paid out");
-    assert!(to_fee == to_creator || to_fee == to_creator + 1);
-    let (_, free_quote) = after.get_trader_balance(&vault);
-    assert_eq!(free_quote.as_u64(), 0);
-    assert_eq!(token_balance(&mut env.ctx, &accounts.vault_quote).await, 0);
-    println!(
-        "swept {} + {} with {held} base circulating",
-        to_creator, to_fee
-    );
-
-    // The holder sells the rest into the lock at exactly the old exit value.
+    // The holder sells the rest into the lock: at least the old exit value.
+    let held = token_balance(&mut env.ctx, &t.base).await;
+    let exit = exit_value(&load_market(&mut env.ctx, &env.market).await, &vault, held);
     let quote_before = token_balance(&mut env.ctx, &t.quote).await;
     swap(&mut env, &t, true, held).await;
     assert_eq!(token_balance(&mut env.ctx, &t.base).await, 0);
     let raised = token_balance(&mut env.ctx, &t.quote).await - quote_before;
     assert!(
-        raised + 10 >= exit_before,
-        "holder raised {raised}, expected {exit_before}"
+        raised + 10 >= exit,
+        "holder raised {raised}, expected {exit}"
     );
 }
 
@@ -2458,12 +2485,34 @@ async fn sweep_refuses_bad_accounts() {
         let err = sweep(&mut env, &lock, &bad).await.unwrap_err();
         assert_eq!(custom_error(err), expected as u32);
     }
+
+    // Only the creator (or the fee wallet) may sweep.
+    let outsider = Keypair::new();
+    let err = sweep_as(&mut env, &lock, &good, &outsider)
+        .await
+        .unwrap_err();
+    assert_eq!(custom_error(err), LockError::NotSweeper as u32);
 }
 
-/// Random asks ladders, random buys and sells by several holders (one stands
-/// in for the fee wallet's 1%), and sweeps at random moments. Every sweep
-/// must leave the circulating supply's exit value unchanged and asks
-/// untouched; at the end every holder sells out completely.
+/// A ladder with bid levels locked the creator's own quote as a floor: never
+/// surplus, so it can't be swept, even with nothing circulating.
+#[tokio::test]
+async fn sweep_refuses_ladders_with_bids() {
+    let mut env = setup().await;
+    let mut levels = asks(3, 1_000_000);
+    levels.extend(bids(3, 1_000_000));
+    let (lock, vault, _, _) = create_and_fund(&mut env, 1, levels).await;
+    let accounts = sweep_accounts(&mut env, &vault).await;
+    place_all(&mut env, &lock).await;
+    let err = sweep(&mut env, &lock, &accounts).await.unwrap_err();
+    assert_eq!(custom_error(err), LockError::LadderHasBids as u32);
+}
+
+/// Random asks ladders, random buys, sells and burns by several holders (one
+/// stands in for the fee wallet's 1%), and sweeps at random moments. Every
+/// sweep must leave the circulating supply's exit value unchanged (or a hair
+/// better) and asks untouched; at the end holders sell out for at least what
+/// the lock's bids were worth to them.
 #[tokio::test]
 async fn fuzz_sweeps_never_reduce_what_holders_can_exit_for() {
     let mut rng = Rng(0x5EED_5EED_1234_5678);
@@ -2523,10 +2572,10 @@ async fn fuzz_sweeps_never_reduce_what_holders_can_exit_for() {
                 let asks_before = vault_asks(&mut env, &vault).await;
                 sweep_all(&mut env, &lock, &accounts).await;
                 let after = load_market(&mut env.ctx, &env.market).await;
-                assert_eq!(
-                    exit_value(&after, &vault, held),
+                assert_exit_kept(
                     exit_before,
-                    "round {round}: sweep changed the exit for {held} circulating"
+                    exit_value(&after, &vault, held),
+                    &format!("round {round}, {held} circulating"),
                 );
                 assert_eq!(
                     vault_asks(&mut env, &vault).await,

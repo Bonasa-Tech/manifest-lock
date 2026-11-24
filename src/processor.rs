@@ -10,18 +10,21 @@
 //! - `deposit_instruction` (in `process_fund`), funds moving INTO the seat
 //! - `batch_update_instruction` with an empty cancel list (in
 //!   `process_place_levels`), orders placed from stored levels only
-//! - in `process_sweep` only: `batch_update_instruction` with cancels and no
-//!   orders, `withdraw_instruction` for quote, and two `transfer_checked`s of
-//!   that quote, half to the creator and half to `FEE_WALLET`
+//! - in `process_sweep` only (asks-only ladders, sent by the creator or
+//!   `FEE_WALLET`): `batch_update_instruction` cancelling surplus bids and
+//!   re-placing at most one trimmed bid, `withdraw_instruction` for quote,
+//!   and two `transfer_checked`s of that quote, half to the creator and half
+//!   to `FEE_WALLET`
 //!
-//! `Sweep` cancels only the vault's bids that no holder could ever sell
-//! into: it keeps the vault's best bids until they cover every base atom
-//! outside the lock (the mint's supply less the lock's own free base and
+//! `Sweep` takes only the part of the vault's bids that no holder could ever
+//! sell into: it keeps the vault's best bids until they cover every base
+//! atom outside the lock (the mint's supply less the lock's own free base and
 //! resting asks, so the fee wallet's share and every other holder count),
-//! and cancels only bids below that. Selling the whole circulating supply
-//! into the lock fills exactly the same bids at the same prices before and
-//! after a sweep. Asks are never cancelled, base is never withdrawn, and the
-//! quote can only go to those two accounts.
+//! trims the bid where that runs out (re-placed at its price rounded up), and
+//! cancels the bids below. Selling the whole circulating supply into the lock
+//! fills the same bids at the same prices (or a hair better) before and after
+//! a sweep. Asks are never cancelled, base is never withdrawn, and the quote
+//! can only go to those two accounts.
 //!
 //! There is no other withdrawal, cancel, close or authority change. The only
 //! other signed CPIs are the system program's `create_account` (or
@@ -608,26 +611,40 @@ impl Placer<'_> {
         )
     }
 
-    /// One `BatchUpdate` for the vault, with no cancels. Manifest charges its
-    /// trader (the vault) a flat fee per batch of reverse orders, so the payer
-    /// first tops the vault up to its rent-exempt minimum plus the fee; the
-    /// minimum stays in the vault for good.
+    /// One `BatchUpdate` for the vault, with no cancels: how `PlaceLevels`
+    /// places stored levels and their flip corrections.
     fn orders(&self, orders: Vec<PlaceOrderParams>) -> ProgramResult {
-        let needed: u64 = Rent::get()?
-            .try_minimum_balance(0)?
-            .checked_add(ADVANCED_ORDER_FEE_LAMPORTS)
-            .ok_or(LockError::NumericalOverflow)?;
-        let held: u64 = self.vault.lamports();
-        if held < needed {
-            // Unsigned: the payer signed the transaction; nothing signs for the vault.
-            invoke(
-                &solana_system_interface::instruction::transfer(
-                    self.payer.pubkey(),
-                    self.vault.pubkey(),
-                    needed - held,
-                ),
-                &[self.payer, self.vault, self.system_program],
-            )?;
+        // No cancels, ever.
+        self.batch(vec![], orders)
+    }
+
+    /// One `BatchUpdate` for the vault. Only `Sweep` passes cancels (surplus
+    /// bids, and the one bid it trims). Manifest charges its trader (the
+    /// vault) a flat fee per batch that places reverse orders, so when there
+    /// are orders the payer first tops the vault up to its rent-exempt
+    /// minimum plus the fee; the minimum stays in the vault for good.
+    fn batch(
+        &self,
+        cancels: Vec<CancelOrderParams>,
+        orders: Vec<PlaceOrderParams>,
+    ) -> ProgramResult {
+        if !orders.is_empty() {
+            let needed: u64 = Rent::get()?
+                .try_minimum_balance(0)?
+                .checked_add(ADVANCED_ORDER_FEE_LAMPORTS)
+                .ok_or(LockError::NumericalOverflow)?;
+            let held: u64 = self.vault.lamports();
+            if held < needed {
+                // Unsigned: the payer signed the transaction; nothing signs for the vault.
+                invoke(
+                    &solana_system_interface::instruction::transfer(
+                        self.payer.pubkey(),
+                        self.vault.pubkey(),
+                        needed - held,
+                    ),
+                    &[self.payer, self.vault, self.system_program],
+                )?;
+            }
         }
         let vault_bump: [u8; 1] = [self.header.vault_bump];
         invoke_signed(
@@ -635,8 +652,7 @@ impl Placer<'_> {
                 &self.header.market,
                 &self.header.vault,
                 None,
-                // No cancels, ever.
-                vec![],
+                cancels,
                 orders,
                 None,
                 None,
@@ -1234,17 +1250,43 @@ fn token_account(
     ))
 }
 
+/// The smallest reverse-order price at or above `price`, as (mantissa,
+/// exponent). Manifest stores prices as u128 × 10^-18 and rests reverse
+/// orders from a mantissa and exponent, so a price Manifest computed (a flip)
+/// may not be expressible exactly; rounding up keeps a re-placed bid at least
+/// as good for sellers (by under one part in 10^8).
+fn price_at_or_above(price: QuoteAtomsPerBaseAtom) -> Option<(u32, i8)> {
+    let words: [u64; 2] = bytemuck::cast(price);
+    let value: u128 = (words[1] as u128) << 64 | words[0] as u128;
+    let mut scale: u128 = 1; // 10^(exponent + 18) at MIN_EXP (-18)
+    for exponent in QuoteAtomsPerBaseAtom::MIN_EXP..=MAX_REVERSE_PRICE_EXPONENT {
+        let mantissa: u128 = value.div_ceil(scale);
+        if mantissa == 0 {
+            return None;
+        }
+        if mantissa <= u32::MAX as u128 {
+            return Some((mantissa as u32, exponent));
+        }
+        scale = scale.checked_mul(10)?;
+    }
+    None
+}
+
 /// Pays out quote the lock's bids can never need, half to the creator and
-/// half to `FEE_WALLET`. Anyone may call it, at any time after sealing.
+/// half to `FEE_WALLET`. Only those two may send it, at any time after
+/// sealing, and only for asks-only ladders (every quote atom the lock holds
+/// then came from buyers, or was sent to it: never the creator's own floor).
 ///
 /// Every base atom outside the lock could be sold into the lock's bids, best
 /// price first. Those sales would fill the vault's highest bids up to the
-/// circulating supply and never reach the ones below: those are cancelled
-/// (lowest first, `MAX_SWEEP_CANCELS` per call) and their quote, with any
-/// other idle quote in the seat, withdrawn and split. Holders can still sell
-/// everything at exactly the prices they could before. Volume keeps adding
-/// floor (each fill flips into a new reverse order), and a sweep only takes
-/// the part no supply exists to reach.
+/// circulating supply and never reach below. So: bids entirely below that
+/// point are cancelled (lowest first, `MAX_SWEEP_CANCELS` per call); the bid
+/// it falls inside is trimmed to just what's needed (cancelled and re-placed
+/// as the same reverse order at its price, rounded up); and the freed quote,
+/// with any other idle quote in the seat, is withdrawn and split. Holders can
+/// still sell everything at the prices they could before, or a hair better.
+/// Volume keeps adding floor (each fill flips into a new reverse order); a
+/// sweep only takes the part no supply exists to reach.
 pub fn process_sweep(program_id: &Pubkey, accounts: &[AccountView]) -> ProgramResult {
     let lock: &AccountView = account(accounts, 0)?;
     let vault: &AccountView = account(accounts, 1)?;
@@ -1258,9 +1300,19 @@ pub fn process_sweep(program_id: &Pubkey, accounts: &[AccountView]) -> ProgramRe
     let quote_token_program: &AccountView = account(accounts, 9)?;
     let system_program: &AccountView = account(accounts, 10)?;
     let manifest_program: &AccountView = account(accounts, 11)?;
+    let caller: &AccountView = account(accounts, 12)?;
 
+    check_signer(caller)?;
     let header: LockHeader = read_header(lock, program_id)?;
+    require(
+        *caller.pubkey() == header.creator || *caller.pubkey() == FEE_WALLET,
+        LockError::NotSweeper,
+    )?;
     require(header.status == status::SEALED, LockError::InvalidStatus)?;
+    require(
+        read_levels(lock, &header)?.iter().all(|l| l.is_bid == 0),
+        LockError::LadderHasBids,
+    )?;
     require(*vault.pubkey() == header.vault, LockError::InvalidVault)?;
     require(*market.pubkey() == header.market, LockError::InvalidMarket)?;
     check_key(base_mint, &header.base_mint)?;
@@ -1295,7 +1347,10 @@ pub fn process_sweep(program_id: &Pubkey, accounts: &[AccountView]) -> ProgramRe
     // Which bids nobody could reach. Read-only pass over the book.
     let mut lowest: [(u64, DataIndex); MAX_SWEEP_CANCELS] = [(0, 0); MAX_SWEEP_CANCELS];
     let mut excess: usize = 0;
-    let (circulating, covered) = {
+    // The bid the circulating supply runs out inside: (sequence, index,
+    // atoms needed from it, its price).
+    let mut boundary: Option<(u64, DataIndex, u64, QuoteAtomsPerBaseAtom)> = None;
+    let (circulating, covered, best_ask) = {
         let data = market.try_borrow()?;
         let book = get_dynamic_account::<MarketFixed>(&data);
         let trader: DataIndex = book.get_trader_index(vault.pubkey());
@@ -1307,6 +1362,11 @@ pub fn process_sweep(program_id: &Pubkey, accounts: &[AccountView]) -> ProgramRe
                 held = held.saturating_add(order.get_num_base_atoms().as_u64());
             }
         }
+        let best_ask: Option<QuoteAtomsPerBaseAtom> = book
+            .get_asks()
+            .iter::<RestingOrder>()
+            .next()
+            .map(|(_, o)| o.get_price());
         let circulating: u64 = supply.saturating_sub(held);
         // Best bid first: keep bids until they cover the circulating supply.
         let mut covered: u64 = 0;
@@ -1314,47 +1374,85 @@ pub fn process_sweep(program_id: &Pubkey, accounts: &[AccountView]) -> ProgramRe
             if order.get_trader_index() != trader {
                 continue;
             }
+            let size: u64 = order.get_num_base_atoms().as_u64();
             if covered < circulating {
-                covered = covered.saturating_add(order.get_num_base_atoms().as_u64());
+                let needed: u64 = circulating - covered;
+                if size > needed {
+                    boundary = Some((
+                        order.get_sequence_number(),
+                        index,
+                        needed,
+                        order.get_price(),
+                    ));
+                    covered = circulating;
+                } else {
+                    covered += size;
+                }
             } else {
                 // Remember the lowest-priced ones (they come last).
                 lowest[excess % MAX_SWEEP_CANCELS] = (order.get_sequence_number(), index);
                 excess += 1;
             }
         }
-        (circulating, covered)
+        (circulating, covered, best_ask)
     };
 
-    let vault_bump: [u8; 1] = [header.vault_bump];
-    let lock_key: Pubkey = *lock.pubkey();
-    let seeds: &[&[&[u8]]] = &[&[b"vault", lock_key.as_ref(), &vault_bump]];
-
-    let cancelled: usize = excess.min(MAX_SWEEP_CANCELS);
-    if cancelled > 0 {
-        let cancels: Vec<CancelOrderParams> = lowest[..cancelled]
-            .iter()
-            .map(|(sequence, index)| CancelOrderParams::new_with_hint(*sequence, Some(*index)))
-            .collect();
-        invoke_signed(
-            &batch_update_instruction(
-                &header.market,
-                &header.vault,
-                None,
-                cancels,
-                // No orders: a sweep never places anything.
-                vec![],
-                None,
-                None,
-                None,
-                None,
-            ),
-            &[vault, market, system_program],
-            seeds,
-        )?;
+    let mut cancels: Vec<CancelOrderParams> = lowest[..excess.min(MAX_SWEEP_CANCELS)]
+        .iter()
+        .map(|(sequence, index)| CancelOrderParams::new_with_hint(*sequence, Some(*index)))
+        .collect();
+    let mut orders: Vec<PlaceOrderParams> = vec![];
+    if let Some((sequence, index, needed, price)) = boundary {
+        // Re-place only what the circulating supply could sell into, at the
+        // same price or a hair above. Skipped if that would reach the best
+        // ask (it would trade instead of resting); the bid stays whole.
+        if let Some((mantissa, exponent)) = price_at_or_above(price) {
+            let new_price =
+                QuoteAtomsPerBaseAtom::try_from_mantissa_and_exponent(mantissa, exponent)
+                    .map_err(|_| LockError::InvalidLevel)?;
+            if best_ask.is_none_or(|ask| new_price < ask) {
+                cancels.push(CancelOrderParams::new_with_hint(sequence, Some(index)));
+                orders.push(PlaceOrderParams::new(
+                    needed,
+                    mantissa,
+                    exponent,
+                    true,
+                    OrderType::Reverse,
+                    header.spread,
+                ));
+            }
+        }
     }
 
-    // Everything idle in the seat's quote: the cancelled bids, plus any
-    // rounding dust or funding surplus, which no order can ever use.
+    let lock_key: Pubkey = *lock.pubkey();
+    let place = Placer {
+        header: &header,
+        lock_key,
+        vault,
+        market,
+        payer: caller,
+        system_program,
+    };
+    let bids_cancelled: usize = cancels.len();
+    if !cancels.is_empty() {
+        if !orders.is_empty() {
+            // The re-placed bid takes a block (and Manifest's spare reserve
+            // after it); the caller pays to grow the market if needed.
+            ensure_free_blocks(
+                market,
+                caller,
+                system_program,
+                1 + MANIFEST_FREE_BLOCK_RESERVE,
+            )?;
+        }
+        place.batch(cancels, orders)?;
+    }
+
+    let vault_bump: [u8; 1] = [header.vault_bump];
+    let seeds: &[&[&[u8]]] = &[&[b"vault", lock_key.as_ref(), &vault_bump]];
+
+    // Everything idle in the seat's quote: the cancelled bids and trimmed
+    // part, plus any rounding dust or funding surplus no order can use.
     let (_, free_quote) = vault_free(market, vault)?;
     if free_quote > 0 {
         invoke_signed(
@@ -1419,7 +1517,7 @@ pub fn process_sweep(program_id: &Pubkey, accounts: &[AccountView]) -> ProgramRe
         withdrawn,
         to_creator,
         to_fee_wallet,
-        bids_cancelled: cancelled as u16,
+        bids_cancelled: bids_cancelled as u16,
         more: (excess > MAX_SWEEP_CANCELS) as u8,
         _padding: [0; 5],
     });

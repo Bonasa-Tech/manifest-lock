@@ -74,13 +74,14 @@ pub struct Swept {
     pub creator: Pubkey,
     /// Base atoms outside the lock when swept: what its kept bids cover.
     pub circulating: u64,
-    /// Base atoms the kept bids buy, best first (at least `circulating`
-    /// unless the lock's bids can't cover it, in which case none were cut).
+    /// Base atoms the kept bids buy: `circulating`, unless the lock's bids
+    /// can't cover it (then nothing was cut).
     pub covered: u64,
     /// Quote atoms withdrawn from the seat (cancelled bids plus idle quote).
     pub withdrawn: u64,
     pub to_creator: u64,
     pub to_fee_wallet: u64,
+    /// Bids cancelled, including one trimmed and re-placed.
     pub bids_cancelled: u16,
     /// 1 if excess bids remain (call again).
     pub more: u8,
