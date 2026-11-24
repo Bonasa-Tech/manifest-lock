@@ -1194,3 +1194,202 @@ async fn anyone_places_after_the_creator_window() {
     env.ctx.banks_client.process_transaction(tx).await.unwrap();
     assert_eq!(header(&mut env.ctx, &lock).await.status, status::SEALED);
 }
+
+// ---- Orders resting before the ladder --------------------------------------
+
+/// Calls PlaceLevels (asking for as many as allowed) until the lock seals.
+/// When levels could fill against the book the program places fewer per
+/// call, so callers loop on the lock's state like this.
+async fn place_all(env: &mut Env, lock: &Pubkey) {
+    for _ in 0..200 {
+        let h = header(&mut env.ctx, lock).await;
+        if h.status == status::SEALED {
+            return;
+        }
+        let count = (h.num_levels - h.levels_placed).min(25) as u8;
+        send(&mut env.ctx, &[place_levels_instruction(lock, &env.market, &env.creator.pubkey(), count)], &[&env.creator])
+            .await
+            .unwrap();
+    }
+    panic!("lock never sealed");
+}
+
+/// Someone else's funded seat on the market, for resting their own orders.
+async fn rest_order(env: &mut Env, who: &Keypair, is_bid: bool, base_atoms: u64, mantissa: u32, exponent: i8) {
+    rest_order_typed(env, who, is_bid, base_atoms, mantissa, exponent, false).await
+}
+
+/// `rest_order`, optionally as the bot's own reverse order (1% spread).
+async fn rest_order_typed(
+    env: &mut Env,
+    who: &Keypair,
+    is_bid: bool,
+    base_atoms: u64,
+    mantissa: u32,
+    exponent: i8,
+    reverse: bool,
+) {
+    use manifest::program::{
+        batch_update::PlaceOrderParams, batch_update_instruction, claim_seat_instruction, deposit_instruction,
+    };
+    use manifest::state::OrderType;
+    let (order_type, last_valid) = if reverse { (OrderType::Reverse, 1_000) } else { (OrderType::Limit, 0) };
+    let trader = who.pubkey();
+    let payer = env.ctx.payer.pubkey();
+    send(&mut env.ctx, &[solana_system_interface::instruction::transfer(&payer, &trader, 1_000_000_000)], &[])
+        .await
+        .unwrap();
+    let (mint, program) = if is_bid {
+        (env.quote_mint, env.quote_program)
+    } else {
+        (env.base_mint, env.base_program)
+    };
+    let token = create_token_account(&mut env.ctx, &mint, &trader).await;
+    // Enough quote for any test bid (well below any supply limit across many
+    // bots); asks need exactly their base.
+    let amount = if is_bid { 1_000_000_000_000_000 } else { base_atoms };
+    let ixs = vec![
+        mint_to_ix(&program, &mint, &token, &env.creator.pubkey(), amount),
+        claim_seat_instruction(&env.market, &trader),
+        deposit_instruction(&env.market, &trader, &mint, amount, &token, program, None),
+        batch_update_instruction(
+            &env.market,
+            &trader,
+            None,
+            vec![],
+            vec![PlaceOrderParams::new(base_atoms, mantissa, exponent, is_bid, order_type, last_valid)],
+            None,
+            None,
+            None,
+            None,
+        ),
+    ];
+    let blockhash = env.ctx.banks_client.get_latest_blockhash().await.unwrap();
+    let tx = Transaction::new_signed_with_payer(&ixs, Some(&trader), &[who, &env.creator], blockhash);
+    env.ctx.banks_client.process_transaction(tx).await.unwrap();
+}
+
+/// A bid resting at or above the ladder's ask prices before the levels go
+/// up. Placing the asks fills it immediately (the vault is the taker), and
+/// the quote received must still end up as the floor: a reverse bid at the
+/// level's flip price, exactly as if a buyer had taken the resting ask. It
+/// must not sit idle in the vault's seat.
+#[tokio::test]
+async fn ask_crossing_a_resting_bid_still_builds_the_floor() {
+    let mut env = setup().await;
+    let (lock, vault, _, _) = create_and_fund(&mut env, 1, asks(10, 1_000_000)).await;
+    // Bot bids 1.20 for three levels' worth, before the ladder is placed.
+    let bot = Keypair::new();
+    rest_order(&mut env, &bot, true, 3_000_000, 120, -2).await;
+
+    place_all(&mut env, &lock).await;
+
+    let market = load_market(&mut env.ctx, &env.market).await;
+    let (free_base, free_quote) = market.get_trader_balance(&vault);
+    let orders = vault_orders(&market, &vault);
+    let bids: Vec<_> = orders.iter().filter(|o| o.0).collect();
+    println!("free base {} free quote {} vault bids {:?}", free_base.as_u64(), free_quote.as_u64(), bids);
+    // What the bot paid is on the book as floor bids, not idle (dust aside).
+    assert!(free_quote.as_u64() < 1_000, "quote left idle in the seat: {}", free_quote.as_u64());
+    assert!(!bids.is_empty(), "no floor bid for the crossed levels");
+    assert_eq!(free_base.as_u64(), 0);
+}
+
+/// A bid level placed into a resting ask (a general lock with a floor):
+/// what the vault buys as a taker must come back as an ask at the flip
+/// price, not sit idle.
+#[tokio::test]
+async fn bid_crossing_a_resting_ask_offers_the_tokens_back() {
+    let mut env = setup().await;
+    let (lock, vault, _, _) = create_and_fund(&mut env, 1, bids(4, 1_000_000)).await;
+    // Someone sells at 0.50, below the lock's bids (0.90, 0.85, ...).
+    let seller = Keypair::new();
+    rest_order(&mut env, &seller, false, 2_500_000, 50, -2).await;
+
+    place_all(&mut env, &lock).await;
+    let market = load_market(&mut env.ctx, &env.market).await;
+    let (free_base, _) = market.get_trader_balance(&vault);
+    let asks: Vec<_> = vault_orders(&market, &vault).into_iter().filter(|o| !o.0).collect();
+    assert_eq!(free_base.as_u64(), 0, "bought tokens left idle");
+    assert!(!asks.is_empty(), "bought tokens not offered back");
+}
+
+/// Random ladders placed into a market where a bot keeps resting its own
+/// orders (limit and reverse, both sides, random prices that often cross
+/// the ladder) before every placement batch. Once sealed, nothing the lock
+/// took in may sit idle in the vault's seat: only its funding surplus and
+/// rounding dust.
+#[tokio::test]
+async fn fuzz_ladders_against_an_opponent_leave_nothing_idle() {
+    let mut rng = Rng(0xA076_1D64_78BD_642F);
+    for round in 0..rounds(12) {
+        let mut env = setup().await;
+        let levels = random_ladder(&mut rng);
+        let (lock, vault) = create_ready(&mut env, round, &levels).await;
+        let base_needed: u64 = levels.iter().filter(|l| !l.is_bid).map(|l| l.base_atoms).sum();
+        let quote = quote_needed(&levels);
+        let (result, _, _) = fund(&mut env, &lock, &vault, base_needed, quote).await;
+        result.unwrap();
+        let quote_surplus = quote - header(&mut env.ctx, &lock).await.quote_locked.min(quote);
+        let _ = quote_surplus;
+
+        loop {
+            let h = header(&mut env.ctx, &lock).await;
+            if h.status == status::SEALED {
+                break;
+            }
+            // The bot rests 0-3 orders at prices around the ladder's range
+            // (asks priced 1.000-9.999, bids 0.100-0.999).
+            for _ in 0..rng.range(0, 3) {
+                let bot = Keypair::new();
+                let is_bid = rng.chance(50);
+                let mantissa = rng.range(100, 12_000) as u32;
+                rest_order_typed(
+                    &mut env,
+                    &bot,
+                    is_bid,
+                    rng.range(1, 3_000_000),
+                    mantissa,
+                    -3,
+                    rng.chance(40),
+                )
+                .await;
+            }
+            let remaining = (h.num_levels - h.levels_placed) as u64;
+            let count = rng.range(1, remaining.min(25)) as u8;
+            send(
+                &mut env.ctx,
+                &[place_levels_instruction(&lock, &env.market, &env.creator.pubkey(), count)],
+                &[&env.creator],
+            )
+            .await
+            .unwrap_or_else(|e| panic!("round {round}: placement failed: {e:?}"));
+        }
+
+        // Funding was exact for base, so any free base is idle intake; free
+        // quote beyond the bids' requirement is idle intake. Allow rounding
+        // dust: under one atom of price per corrective order.
+        let market = load_market(&mut env.ctx, &env.market).await;
+        let (free_base, free_quote) = market.get_trader_balance(&vault);
+        let dust: u64 = 20 * levels.len() as u64;
+        let quote_extra: u64 = quote.saturating_sub(
+            levels
+                .iter()
+                .filter(|l| l.is_bid)
+                .map(|l| {
+                    QuoteAtomsPerBaseAtom::try_from_mantissa_and_exponent(l.price_mantissa, l.price_exponent)
+                        .unwrap()
+                        .checked_quote_for_base(manifest::quantities::BaseAtoms::new(l.base_atoms), true)
+                        .unwrap()
+                        .as_u64()
+                })
+                .sum(),
+        );
+        assert!(free_base.as_u64() <= dust, "round {round}: idle base {}", free_base.as_u64());
+        assert!(
+            free_quote.as_u64() <= quote_extra + dust,
+            "round {round}: idle quote {} (surplus {quote_extra})",
+            free_quote.as_u64()
+        );
+    }
+}

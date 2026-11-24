@@ -47,6 +47,16 @@ the creator) and `PlaceLevels` (paid by its payer) first send Manifest's
 permissionless `Expand` when the market is short. Clients don't need to
 pre-expand, and someone using up a market's free blocks can't stall a lock.
 
+**Levels that fill on placement.** Manifest only flips a *resting* reverse
+order when it fills; whatever an incoming order fills as a taker just lands
+in the trader's seat. For a lock that would leave value idle forever (the
+vault never withdraws) and skip the floor a fill should create, and anyone
+can trigger it by resting orders before or between placements. So when a
+level could fill against the book, `PlaceLevels` places levels one at a time
+(at most 5 per call; call again until SEALED) and rests whatever each filled
+as the reverse order Manifest would have made: an ask's proceeds as a bid at
+its flip price, a bid's tokens as an ask at its flip price.
+
 **First placement.** `PlaceLevels` is permissionless, but the *first* one
 (which opens the book) is reserved for the creator for 150 slots (~60s) after
 `Fund`. Launchbook sends the creator's dev buy in that same transaction, so

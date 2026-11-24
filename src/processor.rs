@@ -33,13 +33,14 @@ use manifest::{
         deposit_instruction, expand_market_instruction, get_dynamic_account, invoke,
         invoke_signed,
     },
-    quantities::{BaseAtoms, QuoteAtomsPerBaseAtom, WrapperU64},
+    quantities::{BaseAtoms, QuoteAtoms, QuoteAtomsPerBaseAtom, WrapperU64},
     state::{
-        MarketFixed, OrderType, ADVANCED_ORDER_FEE_LAMPORTS, MARKET_FIXED_DISCRIMINANT,
-        MARKET_FIXED_SIZE,
+        MarketFixed, OrderType, RestingOrder, ADVANCED_ORDER_FEE_LAMPORTS,
+        MARKET_FIXED_DISCRIMINANT, MARKET_FIXED_SIZE,
     },
     validation::AccountViewExt,
 };
+use hypertree::HyperTreeValueIteratorTrait;
 use pinocchio::{
     account::AccountView,
     error::ProgramError,
@@ -72,6 +73,10 @@ use crate::{
 /// Most levels one `PlaceLevels` call places. Bounded by compute; benchmark
 /// before raising.
 pub const MAX_LEVELS_PER_PLACE: u8 = 25;
+
+/// Most levels one call places when some could fill against the book (each
+/// is placed and corrected on its own, which costs heap and compute).
+pub const MAX_LEVELS_PER_CAREFUL_PLACE: u8 = 5;
 
 /// Slots after funding (~60s) during which only the creator may make the
 /// first placement.
@@ -397,6 +402,129 @@ fn ensure_free_blocks(
     let mut expand = expand_market_instruction(market.pubkey(), payer.pubkey());
     expand.data.extend_from_slice(&needed.to_le_bytes());
     invoke(&expand, &[payer, market, system_program])
+}
+
+/// The vault's free (not resting) balances in its seat.
+fn vault_free(market: &AccountView, vault: &AccountView) -> Result<(u64, u64), ProgramError> {
+    let data = market.try_borrow()?;
+    let (base, quote) = get_dynamic_account::<MarketFixed>(&data).get_trader_balance(vault.pubkey());
+    Ok((base.as_u64(), quote.as_u64()))
+}
+
+/// Whether any level in `batch` could fill against the current book: an ask
+/// at or below the best bid, or a bid at or above the best ask.
+fn batch_may_cross(market: &AccountView, batch: &[Level]) -> Result<bool, ProgramError> {
+    let data = market.try_borrow()?;
+    let book = get_dynamic_account::<MarketFixed>(&data);
+    let best_bid: Option<QuoteAtomsPerBaseAtom> =
+        book.get_bids().iter::<RestingOrder>().next().map(|(_, o)| o.get_price());
+    let best_ask: Option<QuoteAtomsPerBaseAtom> =
+        book.get_asks().iter::<RestingOrder>().next().map(|(_, o)| o.get_price());
+    for level in batch {
+        let price: QuoteAtomsPerBaseAtom = level_price(level)?;
+        let crosses: bool = if level.is_bid == 1 {
+            best_ask.is_some_and(|ask| price >= ask)
+        } else {
+            best_bid.is_some_and(|bid| price <= bid)
+        };
+        if crosses {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The price a level's reverse order flips to when it fills, as Manifest
+/// computes it, in mantissa/exponent form: an ask at p comes back as a bid at
+/// p × (1 − spread), a bid at p as an ask at p ÷ (1 − spread). Rounded toward
+/// the vault (bids down, asks up) when precision has to be dropped. None if
+/// the result can't be expressed as a reverse order price.
+fn flip_price(level: &Level, spread: u32) -> Option<(u32, i8)> {
+    const UNIT: u64 = 100_000;
+    let s: u64 = spread as u64;
+    let is_bid: bool = level.is_bid == 1;
+    let (mut mantissa, mut exponent): (u64, i32) = if is_bid {
+        let numerator: u64 = level.price_mantissa as u64 * UNIT;
+        let denominator: u64 = UNIT - s;
+        (numerator.div_ceil(denominator), level.price_exponent as i32)
+    } else {
+        (level.price_mantissa as u64 * (UNIT - s), level.price_exponent as i32 - 5)
+    };
+    while mantissa > u32::MAX as u64 || exponent < QuoteAtomsPerBaseAtom::MIN_EXP as i32 {
+        mantissa = if is_bid { mantissa.div_ceil(10) } else { mantissa / 10 };
+        exponent += 1;
+    }
+    if mantissa == 0 || exponent > MAX_REVERSE_PRICE_EXPONENT as i32 {
+        return None;
+    }
+    Some((mantissa as u32, exponent as i8))
+}
+
+/// Places orders for the vault, the only way this program trades for it.
+struct Placer<'a> {
+    header: &'a LockHeader,
+    lock_key: Pubkey,
+    vault: &'a AccountView,
+    market: &'a AccountView,
+    payer: &'a AccountView,
+    system_program: &'a AccountView,
+}
+
+impl Placer<'_> {
+    fn level_order(&self, level: &Level) -> PlaceOrderParams {
+        self.reverse(level.base_atoms, level.price_mantissa, level.price_exponent, level.is_bid == 1)
+    }
+
+    fn reverse(&self, base_atoms: u64, mantissa: u32, exponent: i8, is_bid: bool) -> PlaceOrderParams {
+        PlaceOrderParams::new(
+            base_atoms,
+            mantissa,
+            exponent,
+            is_bid,
+            OrderType::Reverse,
+            self.header.spread,
+        )
+    }
+
+    /// One `BatchUpdate` for the vault, with no cancels. Manifest charges its
+    /// trader (the vault) a flat fee per batch of reverse orders, so the payer
+    /// first tops the vault up to its rent-exempt minimum plus the fee; the
+    /// minimum stays in the vault for good.
+    fn orders(&self, orders: Vec<PlaceOrderParams>) -> ProgramResult {
+        let needed: u64 = Rent::get()?
+            .try_minimum_balance(0)?
+            .checked_add(ADVANCED_ORDER_FEE_LAMPORTS)
+            .ok_or(LockError::NumericalOverflow)?;
+        let held: u64 = self.vault.lamports();
+        if held < needed {
+            // Unsigned: the payer signed the transaction; nothing signs for the vault.
+            invoke(
+                &solana_system_interface::instruction::transfer(
+                    self.payer.pubkey(),
+                    self.vault.pubkey(),
+                    needed - held,
+                ),
+                &[self.payer, self.vault, self.system_program],
+            )?;
+        }
+        let vault_bump: [u8; 1] = [self.header.vault_bump];
+        invoke_signed(
+            &batch_update_instruction(
+                &self.header.market,
+                &self.header.vault,
+                None,
+                // No cancels, ever.
+                vec![],
+                orders,
+                None,
+                None,
+                None,
+                None,
+            ),
+            &[self.vault, self.market, self.system_program],
+            &[&[b"vault", self.lock_key.as_ref(), &vault_bump]],
+        )
+    }
 }
 
 /// Marks the lock READY once every level is written and the ladder is sound.
@@ -751,71 +879,87 @@ pub fn process_place_levels(
 
     let from: u16 = header.levels_placed;
     let levels: Vec<Level> = read_levels(lock, &header)?;
-    let orders: Vec<PlaceOrderParams> = levels[from as usize..(from + params.count as u16) as usize]
-        .iter()
-        .map(|level| {
-            PlaceOrderParams::new(
-                level.base_atoms,
-                level.price_mantissa,
-                level.price_exponent,
-                level.is_bid == 1,
-                OrderType::Reverse,
-                header.spread,
-            )
-        })
-        .collect();
-
-    // Manifest charges the batch's trader (the vault) a flat fee for placing
-    // reverse orders. The caller covers it, plus the vault's rent-exempt
-    // minimum the first time, which then stays in the vault for good.
-    let needed: u64 = Rent::get()?
-        .try_minimum_balance(0)?
-        .checked_add(ADVANCED_ORDER_FEE_LAMPORTS)
-        .ok_or(LockError::NumericalOverflow)?;
-    let held: u64 = vault.lamports();
-    if held < needed {
-        // Unsigned: the payer signed the transaction; nothing signs for the vault.
-        invoke(
-            &solana_system_interface::instruction::transfer(
-                payer.pubkey(),
-                vault.pubkey(),
-                needed - held,
-            ),
-            &[payer, vault, system_program],
-        )?;
-    }
-
-    // One block per order placed, plus Manifest's spare reserve: after a
-    // batch, BatchUpdate tops the free list back up toward five blocks at the
-    // trader's expense. The payer grows the market up front so the vault
-    // never has to.
-    ensure_free_blocks(
+    let batch: &[Level] = &levels[from as usize..(from + params.count as u16) as usize];
+    let place = Placer {
+        header: &header,
+        lock_key: *lock.pubkey(),
+        vault,
         market,
         payer,
         system_program,
-        params.count as u32 + MANIFEST_FREE_BLOCK_RESERVE,
-    )?;
+    };
 
-    let vault_bump: [u8; 1] = [header.vault_bump];
+    // Levels actually placed by this call (fewer than asked on the careful
+    // path below; the caller simply calls again).
+    let placed: u16;
+    if !batch_may_cross(market, batch)? {
+        // Nothing on the book can match these levels: they all rest.
+        // One block per order plus Manifest's spare reserve (after a batch,
+        // BatchUpdate tops the free list back up toward five blocks at the
+        // trader's expense); the payer grows the market so the vault never has
+        // to.
+        ensure_free_blocks(
+            market,
+            payer,
+            system_program,
+            params.count as u32 + MANIFEST_FREE_BLOCK_RESERVE,
+        )?;
+        place.orders(batch.iter().map(|l| place.level_order(l)).collect())?;
+        placed = batch.len() as u16;
+    } else {
+        // Some level would fill against an order already on the book. Manifest
+        // only flips a *resting* reverse order when it fills; what an incoming
+        // one fills as a taker just lands in the trader's seat. For the lock
+        // that would leave value idle forever (the vault never withdraws) and
+        // skip the floor a fill should create. So place these one by one and
+        // rest whatever each level filled as the reverse order Manifest would
+        // have made: an ask's proceeds as a bid at its flip price, a bid's
+        // tokens as an ask at its flip price.
+        ensure_free_blocks(
+            market,
+            payer,
+            system_program,
+            // Each level, a possible corrective order, and room for the
+            // reverse orders it takes against to flip.
+            3 * MAX_LEVELS_PER_CAREFUL_PLACE as u32 + MANIFEST_FREE_BLOCK_RESERVE,
+        )?;
+        // Each level costs up to two CPIs and their allocations on a heap
+        // that is never freed, so this path does a few levels per call.
+        let careful: &[Level] = &batch[..batch.len().min(MAX_LEVELS_PER_CAREFUL_PLACE as usize)];
+        placed = careful.len() as u16;
+        for level in careful {
+            let (base_before, quote_before) = vault_free(market, vault)?;
+            place.orders(vec![place.level_order(level)])?;
+            let (base_after, quote_after) = vault_free(market, vault)?;
+            let corrective: Option<PlaceOrderParams> = if level.is_bid == 1 {
+                // Bought base as a taker: offer it back at the flip price.
+                let bought: u64 = base_after.saturating_sub(base_before);
+                flip_price(level, header.spread)
+                    .filter(|_| bought > 0)
+                    .map(|(m, e)| place.reverse(bought, m, e, false))
+            } else {
+                // Sold as a taker: the proceeds become the floor.
+                let proceeds: u64 = quote_after.saturating_sub(quote_before);
+                match flip_price(level, header.spread) {
+                    Some((m, e)) if proceeds > 0 => {
+                        let price = QuoteAtomsPerBaseAtom::try_from_mantissa_and_exponent(m, e)
+                            .map_err(|_| LockError::InvalidLevel)?;
+                        let base: u64 = price
+                            .checked_base_for_quote(QuoteAtoms::new(proceeds), false)?
+                            .as_u64();
+                        (base > 0).then(|| place.reverse(base, m, e, true))
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(order) = corrective {
+                place.orders(vec![order])?;
+            }
+        }
+    }
+
     let lock_key: Pubkey = *lock.pubkey();
-    invoke_signed(
-        &batch_update_instruction(
-            &header.market,
-            &header.vault,
-            None,
-            // No cancels, ever.
-            vec![],
-            orders,
-            None,
-            None,
-            None,
-            None,
-        ),
-        &[vault, market, system_program],
-        &[&[b"vault", lock_key.as_ref(), &vault_bump]],
-    )?;
-
-    header.levels_placed = from + params.count as u16;
+    header.levels_placed = from + placed;
     let sealed: bool = header.levels_placed == header.num_levels;
     if sealed {
         header.status = status::SEALED;
@@ -828,7 +972,7 @@ pub fn process_place_levels(
         market: header.market,
         vault: header.vault,
         from,
-        count: params.count as u16,
+        count: placed,
         levels_placed: header.levels_placed,
         sealed: sealed as u8,
         _padding: 0,
