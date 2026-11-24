@@ -2305,6 +2305,23 @@ fn exit_value(market: &MarketValue, vault: &Pubkey, mut base: u64) -> u64 {
     quote
 }
 
+/// Quote the lock holds: in its bids (what Manifest locked for each) plus
+/// free in its seat. A sweep never takes it below `quote_locked`.
+fn lock_quote(market: &MarketValue, vault: &Pubkey) -> u64 {
+    let index = market.get_trader_index(vault);
+    let mut quote: u64 = market.get_trader_balance(vault).1.as_u64();
+    for (_, order) in market.get_bids().iter::<RestingOrder>() {
+        if order.get_trader_index() == index {
+            quote += order
+                .get_price()
+                .checked_quote_for_base(order.get_num_base_atoms(), true)
+                .unwrap()
+                .as_u64();
+        }
+    }
+    quote
+}
+
 async fn vault_asks(env: &mut Env, vault: &Pubkey) -> Vec<(bool, u64, QuoteAtomsPerBaseAtom, u16)> {
     let market = load_market(&mut env.ctx, &env.market).await;
     vault_orders(&market, vault)
@@ -2494,18 +2511,51 @@ async fn sweep_refuses_bad_accounts() {
     assert_eq!(custom_error(err), LockError::NotSweeper as u32);
 }
 
-/// A ladder with bid levels locked the creator's own quote as a floor: never
-/// surplus, so it can't be swept, even with nothing circulating.
+/// A ladder with bid levels: the quote the creator locked as a floor is
+/// never surplus. With nothing circulating, a sweep finds nothing; after
+/// heavy two-way trading it pays out only what trading added, and the lock
+/// still holds at least the quote it was funded with.
 #[tokio::test]
-async fn sweep_refuses_ladders_with_bids() {
+async fn sweep_keeps_the_creators_floor() {
     let mut env = setup().await;
-    let mut levels = asks(3, 1_000_000);
-    levels.extend(bids(3, 1_000_000));
+    let mut levels = asks(5, 1_000_000);
+    levels.extend(bids(5, 1_000_000));
     let (lock, vault, _, _) = create_and_fund(&mut env, 1, levels).await;
     let accounts = sweep_accounts(&mut env, &vault).await;
     place_all(&mut env, &lock).await;
+    let reserve = header(&mut env.ctx, &lock).await.quote_locked;
+    assert!(reserve > 0);
+
+    // Nothing circulates, so no holder needs any bid: only the reserve
+    // keeps them, and all of it is kept.
+    assert_eq!(circulating(&mut env, &vault).await, 0);
     let err = sweep(&mut env, &lock, &accounts).await.unwrap_err();
-    assert_eq!(custom_error(err), LockError::LadderHasBids as u32);
+    assert_eq!(custom_error(err), LockError::NothingToSweep as u32);
+
+    // Round trips through the asks add spread on top of the floor.
+    let t = trader(&mut env, 100_000_000).await;
+    for _ in 0..5 {
+        swap(&mut env, &t, false, 4_000_000).await;
+        let bought = token_balance(&mut env.ctx, &t.base).await;
+        swap(&mut env, &t, true, bought).await;
+    }
+    let before = lock_quote(&load_market(&mut env.ctx, &env.market).await, &vault);
+    assert!(before > reserve, "trading added nothing");
+    sweep_all(&mut env, &lock, &accounts).await;
+    let after = lock_quote(&load_market(&mut env.ctx, &env.market).await, &vault);
+    let paid = token_balance(&mut env.ctx, &accounts.creator_quote).await
+        + token_balance(&mut env.ctx, &accounts.fee_quote).await;
+    assert!(after >= reserve, "floor taken: {after} < {reserve}");
+    assert!(
+        paid > 0 && before - after == paid,
+        "paid {paid}, lock {before} -> {after}"
+    );
+    assert!(
+        after - reserve < 1_000_000,
+        "left {} beyond the reserve",
+        after - reserve
+    );
+    println!("floor kept: reserve {reserve}, lock {before} -> {after}, paid {paid}");
 }
 
 /// Random asks ladders, random buys, sells and burns by several holders (one
@@ -2520,7 +2570,7 @@ async fn fuzz_sweeps_never_reduce_what_holders_can_exit_for() {
     for round in 0..rounds(10) {
         let mut env = setup().await;
         let n = rng.range(3, 40) as u16;
-        let levels: Vec<LevelParams> = (0..n)
+        let mut levels: Vec<LevelParams> = (0..n)
             .map(|i| LevelParams {
                 base_atoms: rng.range(10_000, 2_000_000),
                 price_mantissa: 1_000 + 37 * i as u32 + rng.range(0, 30) as u32,
@@ -2528,7 +2578,19 @@ async fn fuzz_sweeps_never_reduce_what_holders_can_exit_for() {
                 is_bid: false,
             })
             .collect();
+        // Sometimes a creator's floor of bids below the asks too.
+        if rng.chance(40) {
+            for i in 0..rng.range(1, 10) as u32 {
+                levels.push(LevelParams {
+                    base_atoms: rng.range(10_000, 2_000_000),
+                    price_mantissa: 900 - 41 * i - rng.range(0, 30) as u32,
+                    price_exponent: -3,
+                    is_bid: true,
+                });
+            }
+        }
         let (lock, vault, _, _) = create_and_fund(&mut env, round, levels).await;
+        let reserve = header(&mut env.ctx, &lock).await.quote_locked;
         let accounts = sweep_accounts(&mut env, &vault).await;
         place_all(&mut env, &lock).await;
 
@@ -2581,6 +2643,14 @@ async fn fuzz_sweeps_never_reduce_what_holders_can_exit_for() {
                     vault_asks(&mut env, &vault).await,
                     asks_before,
                     "round {round}: asks"
+                );
+                // The creator's floor stays, unless trading already spent it
+                // (then a sweep takes nothing from it).
+                let quote_before = lock_quote(&before, &vault);
+                let quote_after = lock_quote(&after, &vault);
+                assert!(
+                    quote_after >= reserve.min(quote_before),
+                    "round {round}: lock quote {quote_before} -> {quote_after}, reserve {reserve}"
                 );
             }
         }

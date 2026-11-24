@@ -10,21 +10,24 @@
 //! - `deposit_instruction` (in `process_fund`), funds moving INTO the seat
 //! - `batch_update_instruction` with an empty cancel list (in
 //!   `process_place_levels`), orders placed from stored levels only
-//! - in `process_sweep` only (asks-only ladders, sent by the creator or
-//!   `FEE_WALLET`): `batch_update_instruction` cancelling surplus bids and
+//! - in `process_sweep` only (sent by the creator or `FEE_WALLET`):
+//!   `batch_update_instruction` cancelling surplus bids and
 //!   re-placing at most one trimmed bid, `withdraw_instruction` for quote,
 //!   and two `transfer_checked`s of that quote, half to the creator and half
 //!   to `FEE_WALLET`
 //!
-//! `Sweep` takes only the part of the vault's bids that no holder could ever
-//! sell into: it keeps the vault's best bids until they cover every base
-//! atom outside the lock (the mint's supply less the lock's own free base and
-//! resting asks, so the fee wallet's share and every other holder count),
-//! trims the bid where that runs out (re-placed at its price rounded up), and
-//! cancels the bids below. Selling the whole circulating supply into the lock
-//! fills the same bids at the same prices (or a hair better) before and after
-//! a sweep. Asks are never cancelled, base is never withdrawn, and the quote
-//! can only go to those two accounts.
+//! `Sweep` takes only quote that is neither reachable by any holder nor part
+//! of the creator's floor: it keeps the vault's best bids until they both
+//! cover every base atom outside the lock (the mint's supply less the lock's
+//! own free base and resting asks, so the fee wallet's share and every other
+//! holder count) and hold at least `quote_locked` (what was deposited at
+//! funding), trims the bid where that's met (re-placed at its price rounded
+//! up), and cancels the bids below. If the kept bids hold less than
+//! `quote_locked`, free quote makes up the difference and stays. Selling the
+//! whole circulating supply into the lock fills the same bids at the same
+//! prices (or a hair better) before and after a sweep. Asks are never
+//! cancelled, base is never withdrawn, and the quote can only go to those two
+//! accounts.
 //!
 //! There is no other withdrawal, cancel, close or authority change. The only
 //! other signed CPIs are the system program's `create_account` (or
@@ -1274,17 +1277,19 @@ fn price_at_or_above(price: QuoteAtomsPerBaseAtom) -> Option<(u32, i8)> {
 
 /// Pays out quote the lock's bids can never need, half to the creator and
 /// half to `FEE_WALLET`. Only those two may send it, at any time after
-/// sealing, and only for asks-only ladders (every quote atom the lock holds
-/// then came from buyers, or was sent to it: never the creator's own floor).
+/// sealing.
 ///
-/// Every base atom outside the lock could be sold into the lock's bids, best
-/// price first. Those sales would fill the vault's highest bids up to the
-/// circulating supply and never reach below. So: bids entirely below that
-/// point are cancelled (lowest first, `MAX_SWEEP_CANCELS` per call); the bid
-/// it falls inside is trimmed to just what's needed (cancelled and re-placed
-/// as the same reverse order at its price, rounded up); and the freed quote,
-/// with any other idle quote in the seat, is withdrawn and split. Holders can
-/// still sell everything at the prices they could before, or a hair better.
+/// Two things are kept. Holders: every base atom outside the lock could be
+/// sold into the lock's bids, best price first, filling the vault's highest
+/// bids up to the circulating supply. The creator's floor: whatever quote was
+/// locked at funding (`quote_locked`, the ladder's bids plus any surplus)
+/// stays locked as an amount, at least. So bids are kept, best first, until
+/// both are met; the bid where that happens is trimmed to just what's needed
+/// (cancelled and re-placed as the same reverse order at its price, rounded
+/// up); bids below are cancelled (lowest first, `MAX_SWEEP_CANCELS` per
+/// call); and the freed quote, with any other idle quote in the seat beyond
+/// what the reserve still needs, is withdrawn and split. Holders can still
+/// sell everything at the prices they could before, or a hair better.
 /// Volume keeps adding floor (each fill flips into a new reverse order); a
 /// sweep only takes the part no supply exists to reach.
 pub fn process_sweep(program_id: &Pubkey, accounts: &[AccountView]) -> ProgramResult {
@@ -1309,10 +1314,6 @@ pub fn process_sweep(program_id: &Pubkey, accounts: &[AccountView]) -> ProgramRe
         LockError::NotSweeper,
     )?;
     require(header.status == status::SEALED, LockError::InvalidStatus)?;
-    require(
-        read_levels(lock, &header)?.iter().all(|l| l.is_bid == 0),
-        LockError::LadderHasBids,
-    )?;
     require(*vault.pubkey() == header.vault, LockError::InvalidVault)?;
     require(*market.pubkey() == header.market, LockError::InvalidMarket)?;
     check_key(base_mint, &header.base_mint)?;
@@ -1344,13 +1345,18 @@ pub fn process_sweep(program_id: &Pubkey, accounts: &[AccountView]) -> ProgramRe
     let (supply, _) = mint_supply_and_decimals(base_mint)?;
     let (_, quote_decimals) = mint_supply_and_decimals(quote_mint)?;
 
-    // Which bids nobody could reach. Read-only pass over the book.
+    // The creator's own floor: quote deposited at funding stays locked. The
+    // kept bids (and, if they fall short, free quote) always hold at least
+    // this much. Zero for an asks-only ladder unless someone sent quote first.
+    let reserve: u64 = header.quote_locked;
+
+    // Which bids are surplus. Read-only pass over the book.
     let mut lowest: [(u64, DataIndex); MAX_SWEEP_CANCELS] = [(0, 0); MAX_SWEEP_CANCELS];
     let mut excess: usize = 0;
-    // The bid the circulating supply runs out inside: (sequence, index,
+    // The bid where the keep conditions are met partway: (sequence, index,
     // atoms needed from it, its price).
     let mut boundary: Option<(u64, DataIndex, u64, QuoteAtomsPerBaseAtom)> = None;
-    let (circulating, covered, best_ask) = {
+    let (circulating, covered, kept_quote, best_ask) = {
         let data = market.try_borrow()?;
         let book = get_dynamic_account::<MarketFixed>(&data);
         let trader: DataIndex = book.get_trader_index(vault.pubkey());
@@ -1368,33 +1374,45 @@ pub fn process_sweep(program_id: &Pubkey, accounts: &[AccountView]) -> ProgramRe
             .next()
             .map(|(_, o)| o.get_price());
         let circulating: u64 = supply.saturating_sub(held);
-        // Best bid first: keep bids until they cover the circulating supply.
+        // Best bid first: keep bids until they both cover the circulating
+        // supply and hold the creator's reserve.
         let mut covered: u64 = 0;
+        let mut kept_quote: u64 = 0;
         for (index, order) in book.get_bids().iter::<RestingOrder>() {
             if order.get_trader_index() != trader {
                 continue;
             }
             let size: u64 = order.get_num_base_atoms().as_u64();
-            if covered < circulating {
-                let needed: u64 = circulating - covered;
-                if size > needed {
-                    boundary = Some((
-                        order.get_sequence_number(),
-                        index,
-                        needed,
-                        order.get_price(),
-                    ));
-                    covered = circulating;
+            let price: QuoteAtomsPerBaseAtom = order.get_price();
+            if covered < circulating || kept_quote < reserve {
+                // Atoms still needed from this bid for each condition.
+                let for_cover: u64 = circulating.saturating_sub(covered);
+                let for_reserve: u64 = price
+                    .checked_base_for_quote(
+                        QuoteAtoms::new(reserve.saturating_sub(kept_quote)),
+                        true,
+                    )?
+                    .as_u64();
+                let needed: u64 = for_cover.max(for_reserve);
+                let take: u64 = if size > needed {
+                    boundary = Some((order.get_sequence_number(), index, needed, price));
+                    needed
                 } else {
-                    covered += size;
-                }
+                    size
+                };
+                covered = covered.saturating_add(take);
+                kept_quote = kept_quote.saturating_add(
+                    price
+                        .checked_quote_for_base(BaseAtoms::new(take), true)?
+                        .as_u64(),
+                );
             } else {
                 // Remember the lowest-priced ones (they come last).
                 lowest[excess % MAX_SWEEP_CANCELS] = (order.get_sequence_number(), index);
                 excess += 1;
             }
         }
-        (circulating, covered, best_ask)
+        (circulating, covered, kept_quote, best_ask)
     };
 
     let mut cancels: Vec<CancelOrderParams> = lowest[..excess.min(MAX_SWEEP_CANCELS)]
@@ -1452,15 +1470,18 @@ pub fn process_sweep(program_id: &Pubkey, accounts: &[AccountView]) -> ProgramRe
     let seeds: &[&[&[u8]]] = &[&[b"vault", lock_key.as_ref(), &vault_bump]];
 
     // Everything idle in the seat's quote: the cancelled bids and trimmed
-    // part, plus any rounding dust or funding surplus no order can use.
+    // part, plus any rounding dust or funding surplus no order can use. If
+    // the kept bids hold less than the reserve (holders sold into the floor,
+    // or the creator deposited more than the ladder needed), that much stays.
     let (_, free_quote) = vault_free(market, vault)?;
-    if free_quote > 0 {
+    let withdraw: u64 = free_quote.saturating_sub(reserve.saturating_sub(kept_quote));
+    if withdraw > 0 {
         invoke_signed(
             &withdraw_instruction(
                 &header.market,
                 &header.vault,
                 &header.quote_mint,
-                free_quote,
+                withdraw,
                 vault_quote_token.pubkey(),
                 quote_program,
                 None,

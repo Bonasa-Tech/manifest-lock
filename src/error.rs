@@ -28,9 +28,6 @@ pub enum LockError {
     InvalidRecipient = 17,
     /// Only the lock's creator or `FEE_WALLET` may send `Sweep`.
     NotSweeper = 18,
-    /// `Sweep` is for asks-only ladders: bid levels are the creator's own
-    /// locked floor, never surplus.
-    LadderHasBids = 19,
 }
 
 impl From<LockError> for ProgramError {

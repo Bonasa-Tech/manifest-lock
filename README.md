@@ -40,23 +40,27 @@ against its orders, or as surplus quote through `Sweep`.
 the lock keeps the spread: over time its floor bids grow beyond what the
 tokens outside the lock could ever fill. `Sweep` pays out that surplus and
 nothing else. It can be sent at any time after sealing, only by the lock's
-creator or `FEE_WALLET` (`LBKQ5db8PtZD9SiMqa5khZTCUo6fUKXtTtV7TCCuWiv`),
-and only for asks-only ladders: a ladder with bid levels locked the creator's
-own quote as a floor, which is never surplus. In an asks-only lock every
-quote atom came from buyers (or was sent to it).
+creator or `FEE_WALLET` (`LBKQ5db8PtZD9SiMqa5khZTCUo6fUKXtTtV7TCCuWiv`).
+The quote locked at funding (`quote_locked`: a ladder's bid levels, plus any
+surplus deposited) is the creator's floor and is never surplus: a sweep
+always leaves at least that much quote in the lock. It's an amount, not a
+set of prices; the floor's bids move as they fill and flip, as they always
+do.
 
 1. Circulating supply = the mint's supply minus the lock's own base (free in
    its seat or offered in its asks). The fee wallet's launch share, every
    holder and every other order on the market count as circulating.
-2. Walking the vault's bids best price first, it keeps bids until they add up
-   to the circulating supply. The bid where that runs out is trimmed to just
-   the part needed: cancelled and re-placed as the same reverse order at its
+2. Walking the vault's bids best price first, it keeps bids until they both
+   add up to the circulating supply and hold at least `quote_locked`. The bid
+   where that's met is trimmed to just the part needed: cancelled and re-placed as the same reverse order at its
    price, rounded up to the nearest price Manifest can rest (under one part
    in 10^8 above; skipped if that would reach the best ask). Bids below are
    cancelled, lowest first, up to 24 per call (the `Swept` event's `more`
    says to call again).
-3. It withdraws all free quote in the seat (the cancelled and trimmed bids,
-   plus rounding dust or funding surplus no order can use) and sends half to
+3. It withdraws the free quote in the seat (the cancelled and trimmed bids,
+   plus rounding dust no order can use), less whatever the kept bids fall
+   short of `quote_locked` (holders sold into the floor, or more was
+   deposited than the ladder needed: that much stays), and sends half to
    the creator's and half to the fee wallet's quote accounts, whatever the
    quote token is. No other destination is accepted.
 
@@ -128,7 +132,7 @@ Check the program's upgrade authority on chain.
 | 1 | `WriteLevels { start, levels }` (more levels, before funding) | creator | READY once all are written |
 | 2 | `Fund` (claim seat, deposit **all** of the vault's token balances) | creator | LOCKED |
 | 3 | `PlaceLevels { count ≤ 25 }` (accounts: lock, vault, market, system, Manifest, payer) | **anyone** (the payer covers Manifest's fee); the first one is the creator's for 150 slots (~30s) after funding | SEALED after the last level |
-| 4 | `Sweep` (accounts: lock, vault, market, base mint, quote mint, vault's quote account, market quote vault, creator's and fee wallet's quote accounts, quote token program, system, Manifest, caller) | creator or fee wallet (asks-only ladders) | SEALED (unchanged) |
+| 4 | `Sweep` (accounts: lock, vault, market, base mint, quote mint, vault's quote account, market quote vault, creator's and fee wallet's quote accounts, quote token program, system, Manifest, caller) | creator or fee wallet | SEALED (unchanged) |
 
 `Fund` refuses a ladder the vault can't pay for (after any transfer fee), and
 a ladder where any bid is priced at or above any ask. Clients send the token
@@ -137,8 +141,8 @@ transfer into the vault's token accounts and `Fund` in the same transaction.
 everything in both of the vault's token accounts, even the quote account of an
 asks-only lock: otherwise it would sit outside the seat (and base left there
 would be stranded for good: the vault only ever transfers quote, in `Sweep`). `quote_locked` can therefore be above zero for an
-asks-only lock (someone sent quote to the vault first); it is surplus in the
-seat, not part of the ladder. A later `Sweep` pays it out with the other surplus.
+asks-only lock (someone sent quote to the vault first). It is not part of the
+ladder, but it counts toward the reserve `Sweep` always keeps.
 
 ## Token-2022
 

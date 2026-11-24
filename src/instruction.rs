@@ -1,8 +1,8 @@
 //! Instructions. Data is a one byte tag followed by the Borsh params.
 //!
 //! There are exactly five. Only `Sweep` moves funds out of the seat, and only
-//! quote the lock's bids can never need, for asks-only ladders (see
-//! `process_sweep`):
+//! quote that no holder could reach and that isn't the creator's locked floor
+//! (see `process_sweep`):
 //!
 //! | tag | name          | who        | does                                         |
 //! |-----|---------------|------------|----------------------------------------------|

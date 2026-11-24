@@ -2,9 +2,9 @@
 //!
 //! A lock owns a Manifest seat through a PDA that this program signs only seat
 //! claims, deposits, order placements and `Sweep` for. Whatever is deposited
-//! stays on the market as `Reverse` orders forever, except floor bids (in
-//! asks-only ladders) beyond what all circulating supply could ever sell into,
-//! which `Sweep` pays out. See
+//! stays on the market as `Reverse` orders forever, except floor bids beyond
+//! what all circulating supply could ever sell into (and beyond the quote
+//! locked at funding), which `Sweep` pays out. See
 //! `processor.rs` for the guarantee and `README.md` for integrators.
 
 pub mod error;
