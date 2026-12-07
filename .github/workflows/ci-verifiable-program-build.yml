@@ -1,0 +1,78 @@
+name: Verifiable Program Build
+# Builds manifest_lock.so exactly as the on-chain verification does (same
+# solana-verify version, image digest, arch and library name as the OtterSec
+# record), prints its hash next to the deployed program's, and on a version
+# tag publishes a release with the binary.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  SOLANA_VERIFY_VERSION: '0.5.1'
+  # Manifest's pinned verifiable-build image (cargo-build-sbf 4.3.0, platform-tools v1.57).
+  BASE_IMAGE: 'solanafoundation/solana-verifiable-build@sha256:12fd4c0a0790f0fc41ef74b0cdb6bccc167ba6137eb1adb749bac649481c86bd'
+  SVM_ARCH: 'v3'
+  PROGRAM_ID: 'mLCzffjGP4UsUKEhfHND16dZUdJLwZv3LWAR55SwU6D'
+
+jobs:
+  build:
+    name: Build verifiable program
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # only for the release step, which runs on tags only
+    steps:
+      # Third-party actions are pinned to commits: tags can be moved.
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libudev-dev pkg-config
+
+      - name: Install solana-verify
+        run: |
+          rustup toolchain install 1.89.0 --profile minimal
+          cargo +1.89.0 install solana-verify --version ${{ env.SOLANA_VERIFY_VERSION }} --locked
+
+      - name: Verifiable build manifest_lock
+        run: |
+          solana-verify build --arch ${{ env.SVM_ARCH }} --base-image ${{ env.BASE_IMAGE }} --library-name manifest_lock
+
+      - name: Hashes
+        run: |
+          VERIFY_HASH=$(solana-verify get-executable-hash target/deploy/manifest_lock.so)
+          SHA256=$(sha256sum target/deploy/manifest_lock.so | head -c 64)
+          echo "VERIFY_HASH=$VERIFY_HASH" >> "$GITHUB_ENV"
+          echo "SHA256=$SHA256" >> "$GITHUB_ENV"
+          echo "solana-verify hash: $VERIFY_HASH"
+          echo "sha256:             $SHA256"
+
+      # Informational: matches only once this build is the one deployed.
+      - name: Deployed program hash
+        continue-on-error: true
+        run: |
+          solana-verify get-program-hash -u https://api.mainnet-beta.solana.com ${{ env.PROGRAM_ID }}
+
+      - name: Create release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: ${{ github.ref_name }}
+          body: |
+            manifest_lock solana-verify hash: ${{ env.VERIFY_HASH }}
+            manifest_lock.so sha256: ${{ env.SHA256 }}
+            github commit: ${{ github.sha }}
+          files: |
+            ./target/deploy/manifest_lock.so
+            ./idl/manifest_lock.json
+            ./Cargo.lock
