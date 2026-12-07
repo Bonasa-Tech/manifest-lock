@@ -1,6 +1,8 @@
 //! Instructions. Data is a one byte tag followed by the Borsh params.
 //!
-//! There are exactly four, and none of them moves funds out of anything:
+//! There are exactly five. Only `Sweep` moves funds out of the seat, and only
+//! quote that no holder could reach and that isn't the creator's locked floor
+//! (see `process_sweep`):
 //!
 //! | tag | name          | who        | does                                         |
 //! |-----|---------------|------------|----------------------------------------------|
@@ -8,6 +10,7 @@
 //! | 1   | WriteLevels   | creator    | writes more levels (before funding only)     |
 //! | 2   | Fund          | creator    | claims the vault's seat, deposits everything |
 //! | 3   | PlaceLevels   | anyone     | places the next stored levels                |
+//! | 4   | Sweep         | creator or fee wallet | pays out surplus bids: half each |
 
 use borsh::{BorshDeserialize, BorshSerialize};
 use solana_program::{
@@ -57,7 +60,32 @@ pub enum LockInstruction {
     /// 5. `[writable, signer]` payer: covers Manifest's reverse-order fee
     ///    (and the vault's rent-exempt minimum on the first call), and grows
     ///    the market if it lacks free blocks for the orders
+    ///
+    /// Optional, up to once per side of the market, so levels can trade
+    /// with Manifest global orders (without them, a level that crosses one
+    /// fails the whole call):
+    /// 6+5k. `[]` the side's mint (base or quote)
+    /// 7+5k. `[writable]` its Manifest global, PDA ["global", mint]
+    /// 8+5k. `[writable]` its global vault, PDA ["global-vault", mint]
+    /// 9+5k. `[writable]` the market's vault for that mint
+    /// 10+5k. `[]` the mint's token program
     PlaceLevels = 3,
+    /// Accounts:
+    /// 0. `[]` lock (SEALED)
+    /// 1. `[writable]` vault
+    /// 2. `[writable]` market
+    /// 3. `[]` base mint (for its supply)
+    /// 4. `[]` quote mint
+    /// 5. `[writable]` vault's quote token account (owned by the vault)
+    /// 6. `[writable]` market quote vault
+    /// 7. `[writable]` creator's quote token account (half)
+    /// 8. `[writable]` `FEE_WALLET`'s quote token account (half)
+    /// 9. `[]` quote mint's token program
+    /// 10. `[]` system program
+    /// 11. `[]` Manifest program
+    /// 12. `[writable, signer]` caller: the lock's creator or `FEE_WALLET`;
+    ///     pays Manifest's fee when a bid is trimmed and re-placed
+    Sweep = 4,
 }
 
 impl TryFrom<u8> for LockInstruction {
@@ -68,6 +96,7 @@ impl TryFrom<u8> for LockInstruction {
             1 => Ok(Self::WriteLevels),
             2 => Ok(Self::Fund),
             3 => Ok(Self::PlaceLevels),
+            4 => Ok(Self::Sweep),
             _ => Err(()),
         }
     }
@@ -201,17 +230,78 @@ pub fn place_levels_instruction(
     payer: &Pubkey,
     count: u8,
 ) -> Instruction {
+    place_levels_instruction_with_globals(lock, market, payer, count, &[])
+}
+
+/// `place_levels_instruction` plus Manifest's global accounts for each
+/// `(mint, token program)` given: pass a side whose global exists, so a level
+/// that crosses a global order trades with it instead of failing.
+pub fn place_levels_instruction_with_globals(
+    lock: &Pubkey,
+    market: &Pubkey,
+    payer: &Pubkey,
+    count: u8,
+    globals: &[(Pubkey, Pubkey)],
+) -> Instruction {
+    use manifest::validation::{
+        get_global_address, get_global_vault_address, get_vault_address as market_vault,
+    };
     let (vault, _) = get_vault_address(lock);
+    let mut accounts: Vec<AccountMeta> = vec![
+        AccountMeta::new(*lock, false),
+        AccountMeta::new(vault, false),
+        AccountMeta::new(*market, false),
+        AccountMeta::new_readonly(solana_system_interface::program::ID, false),
+        AccountMeta::new_readonly(manifest::ID, false),
+        AccountMeta::new(*payer, true),
+    ];
+    for (mint, token_program) in globals {
+        accounts.extend([
+            AccountMeta::new_readonly(*mint, false),
+            AccountMeta::new(get_global_address(mint).0, false),
+            AccountMeta::new(get_global_vault_address(mint).0, false),
+            AccountMeta::new(market_vault(market, mint).0, false),
+            AccountMeta::new_readonly(*token_program, false),
+        ]);
+    }
+    Instruction {
+        program_id: crate::ID,
+        accounts,
+        data: data(LockInstruction::PlaceLevels, &PlaceLevelsParams { count }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sweep_instruction(
+    lock: &Pubkey,
+    market: &Pubkey,
+    base_mint: &Pubkey,
+    quote_mint: &Pubkey,
+    vault_quote_token: &Pubkey,
+    creator_quote_token: &Pubkey,
+    fee_wallet_quote_token: &Pubkey,
+    quote_token_program: &Pubkey,
+    caller: &Pubkey,
+) -> Instruction {
+    let (vault, _) = get_vault_address(lock);
+    let (market_quote_vault, _) = manifest::validation::get_vault_address(market, quote_mint);
     Instruction {
         program_id: crate::ID,
         accounts: vec![
-            AccountMeta::new(*lock, false),
+            AccountMeta::new_readonly(*lock, false),
             AccountMeta::new(vault, false),
             AccountMeta::new(*market, false),
+            AccountMeta::new_readonly(*base_mint, false),
+            AccountMeta::new_readonly(*quote_mint, false),
+            AccountMeta::new(*vault_quote_token, false),
+            AccountMeta::new(market_quote_vault, false),
+            AccountMeta::new(*creator_quote_token, false),
+            AccountMeta::new(*fee_wallet_quote_token, false),
+            AccountMeta::new_readonly(*quote_token_program, false),
             AccountMeta::new_readonly(solana_system_interface::program::ID, false),
             AccountMeta::new_readonly(manifest::ID, false),
-            AccountMeta::new(*payer, true),
+            AccountMeta::new(*caller, true),
         ],
-        data: data(LockInstruction::PlaceLevels, &PlaceLevelsParams { count }),
+        data: vec![LockInstruction::Sweep as u8],
     }
 }

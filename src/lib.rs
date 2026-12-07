@@ -1,9 +1,11 @@
 //! Manifest Lock: permanently locked liquidity ladders on Manifest.
 //!
-//! A lock owns a Manifest seat through a PDA that this program can only ever
-//! sign seat claims, deposits and order placements for. Whatever is deposited
-//! stays on the market as `Reverse` orders forever. See `processor.rs` for
-//! the guarantee and `README.md` for integrators.
+//! A lock owns a Manifest seat through a PDA that this program signs only seat
+//! claims, deposits, order placements and `Sweep` for. Whatever is deposited
+//! stays on the market as `Reverse` orders forever, except floor bids beyond
+//! what all circulating supply could ever sell into (and beyond the quote
+//! locked at funding), which `Sweep` pays out. See
+//! `processor.rs` for the guarantee and `README.md` for integrators.
 
 pub mod error;
 pub mod events;
@@ -57,5 +59,11 @@ pub fn process_instruction(
             processor::process_fund(program_id, accounts)
         }
         LockInstruction::PlaceLevels => processor::process_place_levels(program_id, accounts, data),
+        LockInstruction::Sweep => {
+            if !data.is_empty() {
+                return Err(ProgramError::InvalidInstructionData);
+            }
+            processor::process_sweep(program_id, accounts)
+        }
     }
 }
