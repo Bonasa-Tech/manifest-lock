@@ -128,6 +128,12 @@ Solana's default 32KB heap, so clients should request the full 256KB
 program's allocator is sized for it). A caller that doesn't can always make
 progress with `count = 1`: one level's calls fit in 32KB.
 
+**Wrapped SOL can't be the base.** Its mint reports a supply of 0 and has no
+mint authority (wrapping doesn't mint), so `Sweep` would count nothing as
+circulating and pay out every floor bid while holders could still sell into
+them. `CreateLock`, `Fund` and `Sweep` refuse it (error 21). As the quote it
+is fine: only the base mint's supply is read.
+
 **First placement.** `PlaceLevels` is permissionless, but the *first* one
 (which opens the book) is reserved for the creator for 150 slots (~30s at 200ms
 slots) after `Fund`. Launchbook sends the creator's dev buy in that same transaction, so

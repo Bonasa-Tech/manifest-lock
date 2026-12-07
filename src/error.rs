@@ -34,6 +34,9 @@ pub enum LockError {
     /// `PlaceLevels` was given trailing accounts that aren't one group of
     /// Manifest global accounts per side of the market.
     InvalidGlobalAccounts = 20,
+    /// Wrapped SOL can't be a lock's base mint: its mint reports no supply,
+    /// so `Sweep` could not tell which floor bids holders can still reach.
+    NativeBaseMint = 21,
 }
 
 impl From<LockError> for ProgramError {
