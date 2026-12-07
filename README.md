@@ -121,6 +121,13 @@ Manifest will actually fill (their maker's balance covers the trade).
 Placements that trade with global orders cost more compute: up to ~300k CU
 for three bid levels, so raise the limit (or place fewer).
 
+**Heap.** The careful path makes up to four Manifest calls per level, and
+each allocates on a heap that is never freed. Three levels can outgrow
+Solana's default 32KB heap, so clients should request the full 256KB
+(`ComputeBudgetInstruction::request_heap_frame(262_144)`, a few CU; the
+program's allocator is sized for it). A caller that doesn't can always make
+progress with `count = 1`: one level's calls fit in 32KB.
+
 **First placement.** `PlaceLevels` is permissionless, but the *first* one
 (which opens the book) is reserved for the creator for 150 slots (~30s at 200ms
 slots) after `Fund`. Launchbook sends the creator's dev buy in that same transaction, so

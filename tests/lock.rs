@@ -2010,24 +2010,70 @@ async fn fuzz_ladders_against_an_opponent_leave_nothing_idle() {
                 (env.base_mint, env.base_program),
                 (env.quote_mint, env.quote_program),
             ];
-            send(
-                &mut env.ctx,
-                &[
-                    solana_compute_budget_interface::ComputeBudgetInstruction::set_compute_unit_limit(
-                        1_400_000,
-                    ),
-                    manifest_lock::instruction::place_levels_instruction_with_globals(
-                        &lock,
-                        &env.market,
-                        &env.creator.pubkey(),
-                        count,
-                        &globals,
-                    ),
-                ],
-                &[&env.creator],
-            )
-            .await
-            .unwrap_or_else(|e| panic!("round {round}: placement failed: {e:?}"));
+            // Clients placing into a crossing book also request the full
+            // 256KB heap: the careful path's CPIs can outgrow the default
+            // 32KB (the bump allocator never frees).
+            let ixs = [
+                solana_compute_budget_interface::ComputeBudgetInstruction::set_compute_unit_limit(
+                    1_400_000,
+                ),
+                solana_compute_budget_interface::ComputeBudgetInstruction::request_heap_frame(
+                    256 * 1024,
+                ),
+                manifest_lock::instruction::place_levels_instruction_with_globals(
+                    &lock,
+                    &env.market,
+                    &env.creator.pubkey(),
+                    count,
+                    &globals,
+                ),
+            ];
+            if let Err(e) = send(&mut env.ctx, &ixs, &[&env.creator]).await {
+                // Replay it as a simulation for the program logs.
+                let blockhash = env.ctx.banks_client.get_latest_blockhash().await.unwrap();
+                let tx = Transaction::new_signed_with_payer(
+                    &ixs,
+                    Some(&env.ctx.payer.pubkey()),
+                    &[&env.ctx.payer, &env.creator],
+                    blockhash,
+                );
+                let sim = env.ctx.banks_client.simulate_transaction(tx).await.unwrap();
+                let logs = sim
+                    .simulation_details
+                    .map(|d| d.logs.join("\n"))
+                    .unwrap_or_default();
+                let book = |side: &str, m: &MarketValue| -> String {
+                    let tree = if side == "bids" {
+                        m.get_bids()
+                    } else {
+                        m.get_asks()
+                    };
+                    tree.iter::<RestingOrder>()
+                        .map(|(_, o)| {
+                            format!(
+                                "{}{} {}@{:?}",
+                                if o.is_global() { "G " } else { "" },
+                                if o.get_trader_index() == m.get_trader_index(&vault) {
+                                    "vault"
+                                } else {
+                                    "other"
+                                },
+                                o.get_num_base_atoms().as_u64(),
+                                o.get_price()
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let batch = &levels[h.levels_placed as usize..];
+                panic!(
+                    "round {round}: placement of {count} from {} failed: {e:?}\nlevels {:?}\nbids: {}\nasks: {}\nlogs:\n{logs}",
+                    h.levels_placed,
+                    batch.iter().take(count as usize).map(|l| (l.is_bid, l.base_atoms, l.price_mantissa, l.price_exponent)).collect::<Vec<_>>(),
+                    book("bids", &before),
+                    book("asks", &before),
+                );
+            }
             let after = load_market(&mut env.ctx, &env.market).await;
             globals_hit += globals_before.saturating_sub(count_globals(&after));
             // Invariant after every call: idle intake stays at dust. Free
