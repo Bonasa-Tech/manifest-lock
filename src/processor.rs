@@ -148,6 +148,20 @@ fn check_key(info: &AccountView, expected: &Pubkey) -> ProgramResult {
     }
 }
 
+/// Token-2022's wrapped SOL mint (classic SPL Token's is
+/// `spl_token::native_mint::ID`).
+const NATIVE_MINT_2022: Pubkey =
+    solana_program::pubkey!("9pan9bMn5HatX4EJdBwg9VgCa7Uz5HL8N1m5D3NdXejP");
+
+/// Wrapped SOL (either program's native mint) reports a supply of 0 and no
+/// mint authority, yet anyone can wrap more: its supply is unbounded. It is
+/// treated as having a live mint authority, so a SOL-base lock is flagged
+/// `MINT_AUTHORITY_LIVE` at funding and `Sweep` refuses it (otherwise it
+/// would count nothing as circulating and pay out the whole floor).
+fn is_native_mint(mint: &Pubkey) -> bool {
+    *mint == spl_token::native_mint::ID || *mint == NATIVE_MINT_2022
+}
+
 // ---- Lock account access --------------------------------------------------
 
 fn read_header(lock: &AccountView, program_id: &Pubkey) -> Result<LockHeader, ProgramError> {
@@ -316,7 +330,12 @@ impl MintInfo {
 fn mint_info(mint: &AccountView, is_base: bool) -> Result<MintInfo, ProgramError> {
     let program: Pubkey = mint.owner_pubkey();
     let data = mint.try_borrow()?;
-    let mut bits: u8 = 0;
+    // Only the base: a SOL quote is ordinary (its supply is never read).
+    let mut bits: u8 = if is_base && is_native_mint(mint.pubkey()) {
+        flags::MINT_AUTHORITY_LIVE
+    } else {
+        0
+    };
 
     if program == spl_token::ID {
         require(
@@ -1451,7 +1470,10 @@ pub fn process_sweep(program_id: &Pubkey, accounts: &[AccountView]) -> ProgramRe
     // the authority is gone (checked now, not at funding: revoking later
     // makes a lock sweepable).
     let (supply, _, mintable) = mint_supply_and_decimals(base_mint)?;
-    require(!mintable, LockError::MintAuthorityLive)?;
+    require(
+        !mintable && !is_native_mint(base_mint.pubkey()),
+        LockError::MintAuthorityLive,
+    )?;
     let (_, quote_decimals, _) = mint_supply_and_decimals(quote_mint)?;
 
     // The creator's own floor: quote deposited at funding stays locked. The

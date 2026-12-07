@@ -48,7 +48,10 @@ set of prices; the floor's bids move as they fill and flip, as they always
 do. It also refuses while the base mint still has a mint
 authority (checked at sweep time; error 19): supply that could still be
 minted could sell into the floor, so no bid is provably surplus until the
-authority is revoked.
+authority is revoked. Wrapped SOL (either token program's native mint) counts
+as having a live authority: its mint reports a supply of 0 though anyone can
+wrap more, so a SOL-base lock can be created, funded and traded, but never
+swept, and `Fund` records its base as `MINT_AUTHORITY_LIVE`.
 
 1. Circulating supply = the mint's supply minus the lock's own base (free in
    its seat or offered in its asks). The fee wallet's launch share, every

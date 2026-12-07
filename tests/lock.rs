@@ -2255,7 +2255,10 @@ async fn sweep_as(
         &env.quote_program,
         &caller.pubkey(),
     );
-    let blockhash = env.ctx.banks_client.get_latest_blockhash().await.unwrap();
+    // A fresh blockhash each time: two identical sweeps under one blockhash
+    // are the same transaction, and the bank would answer the second from its
+    // status cache instead of running it.
+    let blockhash = env.ctx.get_new_latest_blockhash().await.unwrap();
     let tx =
         Transaction::new_signed_with_payer(&[ix], Some(&caller.pubkey()), &[caller], blockhash);
     env.ctx.banks_client.process_transaction(tx).await
@@ -3185,4 +3188,104 @@ async fn bad_global_accounts_are_refused() {
         .await
         .unwrap_err();
     assert_eq!(custom_error(err), LockError::InvalidGlobalAccounts as u32);
+}
+
+// ---- Wrapped SOL base ---------------------------------------------------------
+
+/// `setup`, but the market's base mint is wrapped SOL. The native mint
+/// reports `supply = 0` and has no mint authority, on mainnet as here.
+async fn setup_sol_base() -> Env {
+    let mut program = ProgramTest::new("manifest_lock", manifest_lock::ID, None);
+    program.add_program("manifest", manifest::ID, None);
+    // Mint layout: authority tag 0, supply 0, decimals 9, initialized, no
+    // freeze authority.
+    let mut mint_data = vec![0u8; spl_token::state::Mint::LEN];
+    mint_data[44] = 9;
+    mint_data[45] = 1;
+    program.add_account(
+        spl_token::native_mint::ID,
+        solana_account::Account {
+            lamports: 1_000_000_000,
+            data: mint_data,
+            owner: spl_token::ID,
+            executable: false,
+            rent_epoch: 0,
+        },
+    );
+    let mut ctx = program.start_with_context().await;
+
+    let base_mint = spl_token::native_mint::ID;
+    let quote_mint = create_mint(&mut ctx, QUOTE_DECIMALS).await;
+    let market = Keypair::new();
+    let payer = ctx.payer.pubkey();
+    let ixs =
+        create_market_instructions(&market.pubkey(), &base_mint, &quote_mint, &payer).unwrap();
+    send(&mut ctx, &ixs, &[&market]).await.unwrap();
+    send(&mut ctx, &[expand_ix(&market.pubkey(), &payer, 64)], &[])
+        .await
+        .unwrap();
+    let creator = ctx.payer.insecure_clone();
+    Env {
+        ctx,
+        base_mint,
+        quote_mint,
+        base_program: spl_token::ID,
+        quote_program: spl_token::ID,
+        market: market.pubkey(),
+        creator,
+    }
+}
+
+/// Wrapped SOL's mint reports a supply of 0 with no mint authority, so a
+/// sweep would count nothing as circulating and pay out every floor bid
+/// while buyers still held the SOL to sell into them. (Before the fix, a
+/// buyer's 1,999,999 quote atoms of floor were swept in full and their exit
+/// through the lock went from 1,980,475 to 0.) Its supply is unbounded
+/// (anyone can wrap more), so it counts as a live mint authority: such a lock
+/// locks, seals and trades, is flagged at funding, and is never swept.
+#[tokio::test]
+async fn wrapped_sol_base_locks_but_never_sweeps() {
+    let mut env = setup_sol_base().await;
+    let levels = asks(3, 1_000_000);
+    let (lock, vault) = create_ready(&mut env, 1, &levels).await;
+    let creator = env.creator.pubkey();
+    let vault_base = create_token_account(&mut env.ctx, &env.base_mint, &vault).await;
+    let vault_quote = create_token_account(&mut env.ctx, &env.quote_mint, &vault).await;
+    // Wrap the ladder's SOL into the vault's base account, then fund.
+    send(
+        &mut env.ctx,
+        &[
+            solana_system_interface::instruction::transfer(&creator, &vault_base, 3_000_000),
+            spl_token::instruction::sync_native(&spl_token::ID, &vault_base).unwrap(),
+            fund_instruction(
+                &creator,
+                &lock,
+                &env.market,
+                &env.base_mint,
+                &env.quote_mint,
+                &vault_base,
+                &vault_quote,
+                &env.base_program,
+                &env.quote_program,
+            ),
+        ],
+        &[],
+    )
+    .await
+    .unwrap();
+    let h = header(&mut env.ctx, &lock).await;
+    assert_eq!(h.base_locked, 3_000_000);
+    assert_ne!(
+        h.flags & flags::MINT_AUTHORITY_LIVE,
+        0,
+        "SOL base not flagged"
+    );
+    place_all(&mut env, &lock).await;
+
+    // Someone buys, so the floor holds their exit; the sweep must refuse.
+    let buyer = trader(&mut env, 2_000_000).await;
+    swap(&mut env, &buyer, false, 2_000_000).await;
+    let a = sweep_accounts(&mut env, &vault).await;
+    let err = sweep(&mut env, &lock, &a).await.unwrap_err();
+    assert_eq!(custom_error(err), LockError::MintAuthorityLive as u32);
 }
