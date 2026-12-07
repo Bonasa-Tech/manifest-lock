@@ -55,8 +55,8 @@ use manifest::{
     },
     quantities::{BaseAtoms, QuoteAtoms, QuoteAtomsPerBaseAtom, WrapperU64},
     state::{
-        MarketFixed, OrderType, RestingOrder, ADVANCED_ORDER_FEE_LAMPORTS,
-        MARKET_FIXED_DISCRIMINANT, MARKET_FIXED_SIZE,
+        GlobalFixed, MarketFixed, OrderType, RestingOrder, ADVANCED_ORDER_FEE_LAMPORTS,
+        GLOBAL_FIXED_SIZE, MARKET_FIXED_DISCRIMINANT, MARKET_FIXED_SIZE,
     },
     validation::AccountViewExt,
 };
@@ -501,14 +501,33 @@ fn batch_may_cross(market: &AccountView, batch: &[Level]) -> Result<bool, Progra
 /// had that many atoms, so a book of cheap asks would leave most of the quote
 /// unspent: re-bidding it would hit the same cheap asks again, round after
 /// round, and whatever was left at the cap would sit idle in the seat.
+///
+/// Global asks count the way Manifest fills them: only if the maker's balance
+/// in the base mint's global (`base_global`) covers what the bid would take,
+/// net of what earlier asks of theirs in this walk took; otherwise Manifest
+/// removes the order and moves on, and so does this. Counting an unbacked one
+/// would size the bid past its budget (the placement would fail); skipping a
+/// backed one would leave budget behind on every round, as a cheap wall does.
 fn bid_size_for_budget(
     market: &AccountView,
     budget: u64,
     price: QuoteAtomsPerBaseAtom,
     now_slot: u32,
+    base_global: Option<&AccountView>,
 ) -> Result<u64, ProgramError> {
     let data = market.try_borrow()?;
     let book = get_dynamic_account::<MarketFixed>(&data);
+    let global_data = match base_global {
+        Some(g) if g.owned_by(&manifest::ID) && g.data_len() >= GLOBAL_FIXED_SIZE => {
+            Some(g.try_borrow()?)
+        }
+        _ => None,
+    };
+    let global = global_data
+        .as_ref()
+        .map(|d| get_dynamic_account::<GlobalFixed>(d));
+    // Global base this walk has counted per maker.
+    let mut drawn: Vec<(Pubkey, u64)> = Vec::new();
     let mut remaining: u64 = budget;
     let mut base: u64 = 0;
     for (_, ask) in book.get_asks().iter::<RestingOrder>() {
@@ -521,17 +540,38 @@ fn bid_size_for_budget(
         }
         let size: BaseAtoms = ask.get_num_base_atoms();
         let cost: u64 = ask_price.checked_quote_for_base(size, true)?.as_u64();
-        if cost <= remaining {
-            base = base
-                .checked_add(size.as_u64())
-                .ok_or(LockError::NumericalOverflow)?;
-            remaining -= cost;
+        // (base taken, quote spent); the last ask is only partly taken.
+        let (take, spent): (u64, u64) = if cost <= remaining {
+            (size.as_u64(), cost)
         } else {
-            // Part of this ask uses up the budget.
             let part: u64 = ask_price
                 .checked_base_for_quote(QuoteAtoms::new(remaining), false)?
                 .as_u64();
-            return Ok(base.checked_add(part).ok_or(LockError::NumericalOverflow)?);
+            (part, remaining)
+        };
+        if ask.is_global() {
+            // Without the base global, Manifest fails the placement here.
+            let Some(global) = global.as_ref() else {
+                break;
+            };
+            let maker: Pubkey = *book.get_trader_key_by_index(ask.get_trader_index());
+            let entry: usize = match drawn.iter().position(|(m, _)| *m == maker) {
+                Some(i) => i,
+                None => {
+                    drawn.push((maker, 0));
+                    drawn.len() - 1
+                }
+            };
+            let balance: u64 = global.get_balance_atoms(&maker).as_u64();
+            if balance.saturating_sub(drawn[entry].1) < take {
+                continue;
+            }
+            drawn[entry].1 += take;
+        }
+        base = base.checked_add(take).ok_or(LockError::NumericalOverflow)?;
+        remaining -= spent;
+        if spent < cost {
+            return Ok(base);
         }
     }
     let rest: u64 = price
@@ -585,6 +625,54 @@ struct Placer<'a> {
     market: &'a AccountView,
     payer: &'a AccountView,
     system_program: &'a AccountView,
+    globals: Globals<'a>,
+}
+
+/// Manifest global accounts `PlaceLevels` forwards to `BatchUpdate`: one
+/// group per side at most, identified by its mint.
+#[derive(Default)]
+struct Globals<'a> {
+    accounts: &'a [AccountView],
+    /// The side's token program, for sides that were given.
+    base: Option<Pubkey>,
+    quote: Option<Pubkey>,
+    /// The base mint's global account, for sizing bids against global asks.
+    base_global: Option<&'a AccountView>,
+}
+
+/// Accounts per side: mint, global, global vault, market vault, token program.
+const GLOBAL_GROUP_LEN: usize = 5;
+
+/// Reads `PlaceLevels`' optional trailing accounts. Only each group's mint is
+/// checked here: Manifest's `BatchUpdate` derives and verifies the rest, and
+/// the CPI fails if any account isn't the one it derives. A group whose
+/// global was never created is passed along and skipped by Manifest.
+fn read_globals<'a>(
+    header: &LockHeader,
+    accounts: &'a [AccountView],
+) -> Result<Globals<'a>, ProgramError> {
+    require(
+        accounts.len().is_multiple_of(GLOBAL_GROUP_LEN) && accounts.len() <= 2 * GLOBAL_GROUP_LEN,
+        LockError::InvalidGlobalAccounts,
+    )?;
+    let mut globals = Globals {
+        accounts,
+        ..Globals::default()
+    };
+    for group in accounts.chunks(GLOBAL_GROUP_LEN) {
+        let mint: &Pubkey = group[0].pubkey();
+        let side: &mut Option<Pubkey> = if *mint == header.base_mint {
+            globals.base_global = Some(&group[1]);
+            &mut globals.base
+        } else if *mint == header.quote_mint {
+            &mut globals.quote
+        } else {
+            return Err(LockError::InvalidGlobalAccounts.into());
+        };
+        require(side.is_none(), LockError::InvalidGlobalAccounts)?;
+        *side = Some(*group[4].pubkey());
+    }
+    Ok(globals)
 }
 
 impl Placer<'_> {
@@ -657,12 +745,15 @@ impl Placer<'_> {
                 None,
                 cancels,
                 orders,
-                None,
-                None,
-                None,
-                None,
+                self.globals.base.map(|_| self.header.base_mint),
+                self.globals.base,
+                self.globals.quote.map(|_| self.header.quote_mint),
+                self.globals.quote,
             ),
-            &[self.vault, self.market, self.system_program],
+            &[self.vault, self.market, self.system_program]
+                .into_iter()
+                .chain(self.globals.accounts.iter())
+                .collect::<Vec<&AccountView>>(),
             &[&[b"vault", self.lock_key.as_ref(), &vault_bump]],
         )
     }
@@ -1039,6 +1130,11 @@ pub fn process_place_levels(
 
     let mut header: LockHeader = read_header(lock, program_id)?;
     require(header.status == status::LOCKED, LockError::InvalidStatus)?;
+    // Global orders a level crosses: with these Manifest trades with them
+    // (or removes them if unbacked) and the careful path below rests what
+    // filled; without them it fails the whole call, so anyone could block
+    // the lock with one crossing global order.
+    let globals: Globals = read_globals(&header, accounts.get(6..).unwrap_or(&[]))?;
     require(*vault.pubkey() == header.vault, LockError::InvalidVault)?;
     require(*market.pubkey() == header.market, LockError::InvalidMarket)?;
     check_key(system_program, &solana_system_interface::program::ID)?;
@@ -1070,6 +1166,7 @@ pub fn process_place_levels(
         market,
         payer,
         system_program,
+        globals,
     };
 
     // Levels actually placed by this call (fewer than asked on the careful
@@ -1148,7 +1245,7 @@ pub fn process_place_levels(
                     QuoteAtomsPerBaseAtom::try_from_mantissa_and_exponent(mantissa, exponent)
                         .map_err(|_| LockError::InvalidLevel)?;
                 let size: u64 = if is_bid {
-                    bid_size_for_budget(market, amount, price, now_slot)?
+                    bid_size_for_budget(market, amount, price, now_slot, place.globals.base_global)?
                 } else {
                     amount
                 };
@@ -1462,6 +1559,9 @@ pub fn process_sweep(program_id: &Pubkey, accounts: &[AccountView]) -> ProgramRe
         market,
         payer: caller,
         system_program,
+        // Sweep's one re-placed bid never reaches the best ask, so it can't
+        // cross a global order.
+        globals: Globals::default(),
     };
     let bids_cancelled: usize = cancels.len();
     if !cancels.is_empty() {

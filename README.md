@@ -104,6 +104,23 @@ order. (Sized by base, a wall of very cheap asks would fill it far under
 budget, and every re-bid of the savings would hit the same wall.) What's left
 after that is rounding dust.
 
+**Global orders.** Manifest's global orders are backed just in time from a
+per-mint global account, and their makers can withdraw that backing while
+the order stays on the book. Trading with one needs that mint's global
+accounts in the `BatchUpdate`; without them Manifest fails any order that
+could rest (as every level does) the moment it reaches one. So one crossing
+global order, backed or not, would block a lock's placement for as long as
+it sat there, and before the first placement almost nobody holds the base
+to clear it. `PlaceLevels` therefore takes each side's global accounts as
+optional trailing accounts and forwards them: a backed global order then
+trades like any other (and the fill is rested as above), an unbacked one is
+removed by Manifest. Clients should pass every side whose global exists
+(Manifest skips one that doesn't): the quote's for asks (SOL and USDC have
+globals), the base's for bids. A bid is sized counting only the global asks
+Manifest will actually fill (their maker's balance covers the trade).
+Placements that trade with global orders cost more compute: up to ~300k CU
+for three bid levels, so raise the limit (or place fewer).
+
 **First placement.** `PlaceLevels` is permissionless, but the *first* one
 (which opens the book) is reserved for the creator for 150 slots (~30s at 200ms
 slots) after `Fund`. Launchbook sends the creator's dev buy in that same transaction, so
@@ -134,7 +151,7 @@ Check the program's upgrade authority on chain.
 | 0 | `CreateLock { lock_id, spread, num_levels, levels }` | creator | WRITING, or READY if all levels were given |
 | 1 | `WriteLevels { start, levels }` (more levels, before funding) | creator | READY once all are written |
 | 2 | `Fund` (claim seat, deposit **all** of the vault's token balances) | creator | LOCKED |
-| 3 | `PlaceLevels { count ≤ 25 }` (accounts: lock, vault, market, system, Manifest, payer) | **anyone** (the payer covers Manifest's fee); the first one is the creator's for 150 slots (~30s) after funding | SEALED after the last level |
+| 3 | `PlaceLevels { count ≤ 25 }` (accounts: lock, vault, market, system, Manifest, payer; then per side, optionally: mint, global, global vault, market vault, token program) | **anyone** (the payer covers Manifest's fee); the first one is the creator's for 150 slots (~30s) after funding | SEALED after the last level |
 | 4 | `Sweep` (accounts: lock, vault, market, base mint, quote mint, vault's quote account, market quote vault, creator's and fee wallet's quote accounts, quote token program, system, Manifest, caller) | creator or fee wallet | SEALED (unchanged) |
 
 `Fund` refuses a ladder the vault can't pay for (after any transfer fee), and

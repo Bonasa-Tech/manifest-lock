@@ -31,6 +31,9 @@ pub enum LockError {
     /// `Sweep` refuses while the base mint can still mint: future supply
     /// could sell into the floor, so no bid is provably surplus.
     MintAuthorityLive = 19,
+    /// `PlaceLevels` was given trailing accounts that aren't one group of
+    /// Manifest global accounts per side of the market.
+    InvalidGlobalAccounts = 20,
 }
 
 impl From<LockError> for ProgramError {

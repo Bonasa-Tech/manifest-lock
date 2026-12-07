@@ -60,6 +60,15 @@ pub enum LockInstruction {
     /// 5. `[writable, signer]` payer: covers Manifest's reverse-order fee
     ///    (and the vault's rent-exempt minimum on the first call), and grows
     ///    the market if it lacks free blocks for the orders
+    ///
+    /// Optional, up to once per side of the market, so levels can trade
+    /// with Manifest global orders (without them, a level that crosses one
+    /// fails the whole call):
+    /// 6+5k. `[]` the side's mint (base or quote)
+    /// 7+5k. `[writable]` its Manifest global, PDA ["global", mint]
+    /// 8+5k. `[writable]` its global vault, PDA ["global-vault", mint]
+    /// 9+5k. `[writable]` the market's vault for that mint
+    /// 10+5k. `[]` the mint's token program
     PlaceLevels = 3,
     /// Accounts:
     /// 0. `[]` lock (SEALED)
@@ -221,17 +230,43 @@ pub fn place_levels_instruction(
     payer: &Pubkey,
     count: u8,
 ) -> Instruction {
+    place_levels_instruction_with_globals(lock, market, payer, count, &[])
+}
+
+/// `place_levels_instruction` plus Manifest's global accounts for each
+/// `(mint, token program)` given: pass a side whose global exists, so a level
+/// that crosses a global order trades with it instead of failing.
+pub fn place_levels_instruction_with_globals(
+    lock: &Pubkey,
+    market: &Pubkey,
+    payer: &Pubkey,
+    count: u8,
+    globals: &[(Pubkey, Pubkey)],
+) -> Instruction {
+    use manifest::validation::{
+        get_global_address, get_global_vault_address, get_vault_address as market_vault,
+    };
     let (vault, _) = get_vault_address(lock);
+    let mut accounts: Vec<AccountMeta> = vec![
+        AccountMeta::new(*lock, false),
+        AccountMeta::new(vault, false),
+        AccountMeta::new(*market, false),
+        AccountMeta::new_readonly(solana_system_interface::program::ID, false),
+        AccountMeta::new_readonly(manifest::ID, false),
+        AccountMeta::new(*payer, true),
+    ];
+    for (mint, token_program) in globals {
+        accounts.extend([
+            AccountMeta::new_readonly(*mint, false),
+            AccountMeta::new(get_global_address(mint).0, false),
+            AccountMeta::new(get_global_vault_address(mint).0, false),
+            AccountMeta::new(market_vault(market, mint).0, false),
+            AccountMeta::new_readonly(*token_program, false),
+        ]);
+    }
     Instruction {
         program_id: crate::ID,
-        accounts: vec![
-            AccountMeta::new(*lock, false),
-            AccountMeta::new(vault, false),
-            AccountMeta::new(*market, false),
-            AccountMeta::new_readonly(solana_system_interface::program::ID, false),
-            AccountMeta::new_readonly(manifest::ID, false),
-            AccountMeta::new(*payer, true),
-        ],
+        accounts,
         data: data(LockInstruction::PlaceLevels, &PlaceLevelsParams { count }),
     }
 }

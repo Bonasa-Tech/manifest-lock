@@ -1755,10 +1755,12 @@ async fn rest_order_typed(
             vec![PlaceOrderParams::new(
                 base_atoms, mantissa, exponent, is_bid, order_type, last_valid,
             )],
-            None,
-            None,
-            None,
-            None,
+            // Both globals, so crossing another bot's global order trades
+            // (Manifest skips a global that was never created).
+            Some(env.base_mint),
+            Some(env.base_program),
+            Some(env.quote_mint),
+            Some(env.quote_program),
         ),
     ];
     let blockhash = env.ctx.banks_client.get_latest_blockhash().await.unwrap();
@@ -1888,6 +1890,18 @@ async fn bid_crossing_a_resting_ask_offers_the_tokens_back() {
     assert!(!asks.is_empty(), "bought tokens not offered back");
 }
 
+/// Global orders resting on either side of the book.
+fn count_globals(m: &MarketValue) -> u64 {
+    [m.get_bids(), m.get_asks()]
+        .into_iter()
+        .map(|side| {
+            side.iter::<RestingOrder>()
+                .filter(|(_, o)| o.is_global())
+                .count() as u64
+        })
+        .sum()
+}
+
 /// Random ladders placed into a market where a bot keeps resting its own
 /// orders (limit and reverse, both sides, random prices that often cross
 /// the ladder) before every placement batch. Once sealed, nothing the lock
@@ -1897,6 +1911,8 @@ async fn bid_crossing_a_resting_ask_offers_the_tokens_back() {
 async fn fuzz_ladders_against_an_opponent_leave_nothing_idle() {
     let mut rng = Rng(0xA076_1D64_78BD_642F);
     let mut worst_remainder: u64 = 0;
+    let mut globals_rested: u64 = 0;
+    let mut globals_hit: u64 = 0;
     for round in 0..rounds(12) {
         let mut env = setup().await;
         let levels = random_ladder(&mut rng);
@@ -1944,20 +1960,40 @@ async fn fuzz_ladders_against_an_opponent_leave_nothing_idle() {
                 {
                     sold_below_bids = true;
                 }
-                rest_order_typed(
-                    &mut env,
-                    &bot,
-                    is_bid,
-                    rng.range(1, 3_000_000),
-                    mantissa,
-                    -3,
-                    rng.chance(40),
-                )
-                .await;
+                if rng.chance(30) {
+                    // Global orders: 1-3 for one maker sharing one balance,
+                    // fully, partly or not at all backed.
+                    let orders: Vec<(u64, u32, i8)> = (0..rng.range(1, 3))
+                        .map(|_| {
+                            (
+                                rng.range(1, 3_000_000),
+                                (mantissa as u64 + rng.range(0, 500)).min(12_000) as u32,
+                                -3,
+                            )
+                        })
+                        .collect();
+                    let keep = [100, 100, 60, 30, 0][rng.range(0, 4) as usize];
+                    // Crossing ones are refused (global orders are post-only).
+                    if rest_global_orders(&mut env, &bot, is_bid, &orders, keep).await {
+                        globals_rested += 1;
+                    }
+                } else {
+                    rest_order_typed(
+                        &mut env,
+                        &bot,
+                        is_bid,
+                        rng.range(1, 3_000_000),
+                        mantissa,
+                        -3,
+                        rng.chance(40),
+                    )
+                    .await;
+                }
             }
             let remaining = (h.num_levels - h.levels_placed) as u64;
             let count = rng.range(1, remaining.min(25)) as u8;
             let before = load_market(&mut env.ctx, &env.market).await;
+            let globals_before = count_globals(&before);
             let best_bid = before
                 .get_bids()
                 .iter::<RestingOrder>()
@@ -1968,18 +2004,32 @@ async fn fuzz_ladders_against_an_opponent_leave_nothing_idle() {
                 .iter::<RestingOrder>()
                 .next()
                 .map(|(_, o)| o.get_price());
+            // As a client would: both sides' globals (Manifest skips one
+            // that was never created) and a raised compute limit.
+            let globals = [
+                (env.base_mint, env.base_program),
+                (env.quote_mint, env.quote_program),
+            ];
             send(
                 &mut env.ctx,
-                &[place_levels_instruction(
-                    &lock,
-                    &env.market,
-                    &env.creator.pubkey(),
-                    count,
-                )],
+                &[
+                    solana_compute_budget_interface::ComputeBudgetInstruction::set_compute_unit_limit(
+                        1_400_000,
+                    ),
+                    manifest_lock::instruction::place_levels_instruction_with_globals(
+                        &lock,
+                        &env.market,
+                        &env.creator.pubkey(),
+                        count,
+                        &globals,
+                    ),
+                ],
                 &[&env.creator],
             )
             .await
             .unwrap_or_else(|e| panic!("round {round}: placement failed: {e:?}"));
+            let after = load_market(&mut env.ctx, &env.market).await;
+            globals_hit += globals_before.saturating_sub(count_globals(&after));
             // Invariant after every call: idle intake stays at dust. Free
             // balances may also hold not-yet-placed levels' funds and surplus.
             let h2 = header(&mut env.ctx, &lock).await;
@@ -2066,6 +2116,9 @@ async fn fuzz_ladders_against_an_opponent_leave_nothing_idle() {
         );
     }
     println!("opponent fuzz: worst idle quote remainder {worst_remainder} atoms");
+    println!(
+        "opponent fuzz: {globals_rested} global order groups rested, {globals_hit} global orders filled or removed by placements"
+    );
 }
 
 /// A level whose flip price would fall outside Manifest's reverse-order price
@@ -2755,4 +2808,335 @@ async fn sweep_token_2022_quote() {
         );
         assert_eq!(token_balance(&mut env.ctx, &accounts.vault_quote).await, 0);
     }
+}
+
+// ---- Global orders --------------------------------------------------------
+
+/// `place_all`, passing Manifest's global accounts for `globals`
+/// (`(mint, token program)` per side).
+async fn place_all_with(env: &mut Env, lock: &Pubkey, globals: &[(Pubkey, Pubkey)]) {
+    use manifest_lock::instruction::place_levels_instruction_with_globals;
+    for _ in 0..200 {
+        let h = header(&mut env.ctx, lock).await;
+        if h.status == status::SEALED {
+            return;
+        }
+        let count = (h.num_levels - h.levels_placed).min(25) as u8;
+        // Placing into global orders costs more than the default 200k CU:
+        // clients raise the limit (any value up to 1.4M) or place fewer.
+        send(
+            &mut env.ctx,
+            &[
+                solana_compute_budget_interface::ComputeBudgetInstruction::set_compute_unit_limit(
+                    1_400_000,
+                ),
+                place_levels_instruction_with_globals(
+                    lock,
+                    &env.market,
+                    &env.creator.pubkey(),
+                    count,
+                    globals,
+                ),
+            ],
+            &[&env.creator],
+        )
+        .await
+        .unwrap();
+    }
+    panic!("lock never sealed");
+}
+
+/// Rests a Manifest global order for `who` (a bid is backed by the quote
+/// mint's global, an ask by the base mint's). With `backed` false the
+/// backing is withdrawn right after, leaving the order on the book unbacked.
+#[allow(clippy::too_many_arguments)]
+async fn rest_global_order(
+    env: &mut Env,
+    who: &Keypair,
+    is_bid: bool,
+    base_atoms: u64,
+    mantissa: u32,
+    exponent: i8,
+    backed: bool,
+) {
+    let keep = if backed { 100 } else { 0 };
+    let placed =
+        rest_global_orders(env, who, is_bid, &[(base_atoms, mantissa, exponent)], keep).await;
+    assert!(placed, "global order refused");
+}
+
+/// Several global orders on one side for one maker, sharing one global
+/// balance. Asks are backed by exactly their base; then all but `keep_pct`
+/// percent of the backing is withdrawn (100 keeps it all, 0 none). Global
+/// orders are post-only: false if Manifest refused them for crossing.
+async fn rest_global_orders(
+    env: &mut Env,
+    who: &Keypair,
+    is_bid: bool,
+    orders: &[(u64, u32, i8)],
+    keep_pct: u64,
+) -> bool {
+    use manifest::program::{
+        batch_update::PlaceOrderParams, batch_update_instruction, claim_seat_instruction,
+        create_global_instruction, global_add_trader_instruction, global_deposit_instruction,
+        global_withdraw_instruction,
+    };
+    use manifest::state::OrderType;
+    use manifest::validation::get_global_address;
+    let trader = who.pubkey();
+    let payer = env.ctx.payer.pubkey();
+    send(
+        &mut env.ctx,
+        &[solana_system_interface::instruction::transfer(
+            &payer,
+            &trader,
+            1_000_000_000,
+        )],
+        &[],
+    )
+    .await
+    .unwrap();
+    let (mint, program) = if is_bid {
+        (env.quote_mint, env.quote_program)
+    } else {
+        (env.base_mint, env.base_program)
+    };
+    let (global, _) = get_global_address(&mint);
+    if env
+        .ctx
+        .banks_client
+        .get_account(global)
+        .await
+        .unwrap()
+        .is_none()
+    {
+        send(
+            &mut env.ctx,
+            &[create_global_instruction(&mint, &payer, &program)],
+            &[],
+        )
+        .await
+        .unwrap();
+    }
+    let token = create_token_account(&mut env.ctx, &mint, &trader).await;
+    let amount: u64 = if is_bid {
+        orders
+            .iter()
+            .map(|&(base, m, e)| {
+                QuoteAtomsPerBaseAtom::try_from_mantissa_and_exponent(m, e)
+                    .unwrap()
+                    .checked_quote_for_base(manifest::quantities::BaseAtoms::new(base), true)
+                    .unwrap()
+                    .as_u64()
+            })
+            .sum()
+    } else {
+        orders.iter().map(|o| o.0).sum()
+    };
+    let (base_opt, base_program_opt, quote_opt, quote_program_opt) = if is_bid {
+        (None, None, Some(mint), Some(program))
+    } else {
+        (Some(mint), Some(program), None, None)
+    };
+    let ixs = vec![
+        mint_to_ix(&program, &mint, &token, &env.creator.pubkey(), amount),
+        global_add_trader_instruction(&global, &trader),
+        global_deposit_instruction(&mint, &trader, &token, &program, amount),
+        claim_seat_instruction(&env.market, &trader),
+        batch_update_instruction(
+            &env.market,
+            &trader,
+            None,
+            vec![],
+            orders
+                .iter()
+                .map(|&(base, m, e)| {
+                    PlaceOrderParams::new(base, m, e, is_bid, OrderType::Global, 0)
+                })
+                .collect(),
+            base_opt,
+            base_program_opt,
+            quote_opt,
+            quote_program_opt,
+        ),
+    ];
+    let blockhash = env.ctx.banks_client.get_latest_blockhash().await.unwrap();
+    let tx =
+        Transaction::new_signed_with_payer(&ixs, Some(&trader), &[who, &env.creator], blockhash);
+    if env.ctx.banks_client.process_transaction(tx).await.is_err() {
+        return false;
+    }
+    let withdraw = amount - amount * keep_pct / 100;
+    if withdraw > 0 {
+        send(
+            &mut env.ctx,
+            &[global_withdraw_instruction(
+                &mint, &trader, &token, &program, withdraw,
+            )],
+            &[who],
+        )
+        .await
+        .unwrap();
+    }
+    true
+}
+
+/// Orders on the market that aren't the vault's: (is_bid, base atoms).
+fn other_orders(market: &MarketValue, vault: &Pubkey) -> Vec<(bool, u64)> {
+    let index = market.get_trader_index(vault);
+    let mut out = vec![];
+    for (is_bid, side) in [(true, market.get_bids()), (false, market.get_asks())] {
+        for (_, order) in side.iter::<RestingOrder>() {
+            if order.get_trader_index() != index {
+                out.push((is_bid, order.get_num_base_atoms().as_u64()));
+            }
+        }
+    }
+    out
+}
+
+/// Review M2, the launch case: before the ladder goes up, someone rests a
+/// global bid (backed by the quote's global) at or above the first ask.
+/// Without the global accounts every placement fails with Manifest's
+/// MissingGlobal; with them the asks sell into it like any resting bid, and
+/// the proceeds become the floor.
+#[tokio::test]
+async fn global_bid_crossing_the_first_ask_is_traded() {
+    let mut env = setup().await;
+    let (lock, vault, _, _) = create_and_fund(&mut env, 1, asks(10, 1_000_000)).await;
+    let bot = Keypair::new();
+    rest_global_order(&mut env, &bot, true, 3_000_000, 120, -2, true).await;
+
+    let without = send(
+        &mut env.ctx,
+        &[place_levels_instruction(
+            &lock,
+            &env.market,
+            &env.creator.pubkey(),
+            10,
+        )],
+        &[&env.creator],
+    )
+    .await;
+    assert!(
+        without.is_err(),
+        "placement crossed a global without its accounts"
+    );
+
+    let quote = (env.quote_mint, env.quote_program);
+    place_all_with(&mut env, &lock, &[quote]).await;
+
+    let market = load_market(&mut env.ctx, &env.market).await;
+    let (free_base, free_quote) = market.get_trader_balance(&vault);
+    assert!(
+        free_quote.as_u64() < 1_000,
+        "quote left idle in the seat: {}",
+        free_quote.as_u64()
+    );
+    assert_eq!(free_base.as_u64(), 0);
+    assert!(
+        vault_orders(&market, &vault).iter().any(|o| o.0),
+        "no floor bid for the filled levels"
+    );
+    assert!(
+        other_orders(&market, &vault).is_empty(),
+        "the global bid should be filled"
+    );
+}
+
+/// The cheap version of the same block: the global bid's backing is
+/// withdrawn, so it stays on the book unbacked. With the global accounts
+/// Manifest removes it, nothing trades, and the ladder seals untouched.
+#[tokio::test]
+async fn unbacked_global_bid_cannot_block_placement() {
+    let mut env = setup().await;
+    let levels = asks(10, 1_000_000);
+    let (lock, vault, _, _) = create_and_fund(&mut env, 1, levels.clone()).await;
+    let bot = Keypair::new();
+    rest_global_order(&mut env, &bot, true, 3_000_000, 120, -2, false).await;
+
+    let quote = (env.quote_mint, env.quote_program);
+    place_all_with(&mut env, &lock, &[quote]).await;
+
+    let market = load_market(&mut env.ctx, &env.market).await;
+    let (free_base, free_quote) = market.get_trader_balance(&vault);
+    assert_eq!((free_base.as_u64(), free_quote.as_u64()), (0, 0));
+    let orders = vault_orders(&market, &vault);
+    assert_eq!(orders.len(), levels.len());
+    assert!(orders.iter().all(|o| !o.0 && o.1 == 1_000_000));
+    assert!(
+        other_orders(&market, &vault).is_empty(),
+        "unbacked bid left"
+    );
+}
+
+/// A general lock with bid levels, and a global ask (backed by the base's
+/// global) below them: the bid buys from it and offers the tokens back.
+/// Both sides' globals are passed, as a client does when both exist.
+#[tokio::test]
+async fn bid_crossing_a_global_ask_offers_the_tokens_back() {
+    let mut env = setup().await;
+    let (lock, vault, _, _) = create_and_fund(&mut env, 1, bids(4, 1_000_000)).await;
+    let seller = Keypair::new();
+    rest_global_order(&mut env, &seller, false, 2_500_000, 50, -2, true).await;
+
+    let both = [
+        (env.base_mint, env.base_program),
+        (env.quote_mint, env.quote_program),
+    ];
+    place_all_with(&mut env, &lock, &both).await;
+
+    let market = load_market(&mut env.ctx, &env.market).await;
+    let (free_base, free_quote) = market.get_trader_balance(&vault);
+    assert_eq!(free_base.as_u64(), 0, "bought tokens left idle");
+    assert!(
+        free_quote.as_u64() < 1_000,
+        "quote left idle in the seat: {}",
+        free_quote.as_u64()
+    );
+    assert!(
+        vault_orders(&market, &vault).iter().any(|o| !o.0),
+        "bought tokens not offered back"
+    );
+}
+
+/// Trailing accounts must be whole groups for the market's own mints.
+#[tokio::test]
+async fn bad_global_accounts_are_refused() {
+    use manifest_lock::instruction::place_levels_instruction_with_globals;
+    let mut env = setup().await;
+    let (lock, _, _, _) = create_and_fund(&mut env, 1, asks(4, 1_000_000)).await;
+    let other_mint = Pubkey::new_unique();
+    let quote = (env.quote_mint, env.quote_program);
+    let cases: Vec<Vec<(Pubkey, Pubkey)>> =
+        vec![vec![(other_mint, env.quote_program)], vec![quote, quote]];
+    for globals in cases {
+        let err = send(
+            &mut env.ctx,
+            &[place_levels_instruction_with_globals(
+                &lock,
+                &env.market,
+                &env.creator.pubkey(),
+                4,
+                &globals,
+            )],
+            &[&env.creator],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(custom_error(err), LockError::InvalidGlobalAccounts as u32);
+    }
+    // A partial group.
+    let mut ix = place_levels_instruction_with_globals(
+        &lock,
+        &env.market,
+        &env.creator.pubkey(),
+        4,
+        &[quote],
+    );
+    ix.accounts.pop();
+    let err = send(&mut env.ctx, &[ix], &[&env.creator])
+        .await
+        .unwrap_err();
+    assert_eq!(custom_error(err), LockError::InvalidGlobalAccounts as u32);
 }
