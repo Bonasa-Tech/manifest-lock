@@ -153,15 +153,13 @@ fn check_key(info: &AccountView, expected: &Pubkey) -> ProgramResult {
 const NATIVE_MINT_2022: Pubkey =
     solana_program::pubkey!("9pan9bMn5HatX4EJdBwg9VgCa7Uz5HL8N1m5D3NdXejP");
 
-/// Wrapped SOL can't be a lock's base. Its mint reports a supply of 0 and has
-/// no mint authority (wrapping doesn't mint), so `Sweep` would count nothing
-/// as circulating and pay out every floor bid, though any SOL holder could
-/// sell into them. As the quote it is fine: only the base's supply is read.
-fn check_base_not_native(base_mint: &Pubkey) -> ProgramResult {
-    require(
-        *base_mint != spl_token::native_mint::ID && *base_mint != NATIVE_MINT_2022,
-        LockError::NativeBaseMint,
-    )
+/// Wrapped SOL (either program's native mint) reports a supply of 0 and no
+/// mint authority, yet anyone can wrap more: its supply is unbounded. It is
+/// treated as having a live mint authority, so a SOL-base lock is flagged
+/// `MINT_AUTHORITY_LIVE` at funding and `Sweep` refuses it (otherwise it
+/// would count nothing as circulating and pay out the whole floor).
+fn is_native_mint(mint: &Pubkey) -> bool {
+    *mint == spl_token::native_mint::ID || *mint == NATIVE_MINT_2022
 }
 
 // ---- Lock account access --------------------------------------------------
@@ -332,7 +330,12 @@ impl MintInfo {
 fn mint_info(mint: &AccountView, is_base: bool) -> Result<MintInfo, ProgramError> {
     let program: Pubkey = mint.owner_pubkey();
     let data = mint.try_borrow()?;
-    let mut bits: u8 = 0;
+    // Only the base: a SOL quote is ordinary (its supply is never read).
+    let mut bits: u8 = if is_base && is_native_mint(mint.pubkey()) {
+        flags::MINT_AUTHORITY_LIVE
+    } else {
+        0
+    };
 
     if program == spl_token::ID {
         require(
@@ -880,7 +883,6 @@ pub fn process_create_lock(
         validate_level(level)?;
     }
     let (base_mint, quote_mint) = market_mints(market)?;
-    check_base_not_native(&base_mint)?;
 
     let lock_id_le: [u8; 8] = params.lock_id.to_le_bytes();
     let (lock_key, bump) = Pubkey::find_program_address(
@@ -1010,8 +1012,6 @@ pub fn process_fund(program_id: &Pubkey, accounts: &[AccountView]) -> ProgramRes
     )?;
     check_key(base_mint, &header.base_mint)?;
     check_key(quote_mint, &header.quote_mint)?;
-    // Checked again here, for locks created before CreateLock refused it.
-    check_base_not_native(&header.base_mint)?;
     check_key(system_program, &solana_system_interface::program::ID)?;
     check_key(manifest_program, &manifest::ID)?;
 
@@ -1440,8 +1440,6 @@ pub fn process_sweep(program_id: &Pubkey, accounts: &[AccountView]) -> ProgramRe
     require(*market.pubkey() == header.market, LockError::InvalidMarket)?;
     check_key(base_mint, &header.base_mint)?;
     check_key(quote_mint, &header.quote_mint)?;
-    // Checked again here, for locks created before CreateLock refused it.
-    check_base_not_native(&header.base_mint)?;
     check_key(system_program, &solana_system_interface::program::ID)?;
     check_key(manifest_program, &manifest::ID)?;
     let quote_program: Pubkey = quote_mint.owner_pubkey();
@@ -1472,7 +1470,10 @@ pub fn process_sweep(program_id: &Pubkey, accounts: &[AccountView]) -> ProgramRe
     // the authority is gone (checked now, not at funding: revoking later
     // makes a lock sweepable).
     let (supply, _, mintable) = mint_supply_and_decimals(base_mint)?;
-    require(!mintable, LockError::MintAuthorityLive)?;
+    require(
+        !mintable && !is_native_mint(base_mint.pubkey()),
+        LockError::MintAuthorityLive,
+    )?;
     let (_, quote_decimals, _) = mint_supply_and_decimals(quote_mint)?;
 
     // The creator's own floor: quote deposited at funding stays locked. The

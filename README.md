@@ -48,7 +48,10 @@ set of prices; the floor's bids move as they fill and flip, as they always
 do. It also refuses while the base mint still has a mint
 authority (checked at sweep time; error 19): supply that could still be
 minted could sell into the floor, so no bid is provably surplus until the
-authority is revoked.
+authority is revoked. Wrapped SOL (either token program's native mint) counts
+as having a live authority: its mint reports a supply of 0 though anyone can
+wrap more, so a SOL-base lock can be created, funded and traded, but never
+swept, and `Fund` records its base as `MINT_AUTHORITY_LIVE`.
 
 1. Circulating supply = the mint's supply minus the lock's own base (free in
    its seat or offered in its asks). The fee wallet's launch share, every
@@ -127,12 +130,6 @@ Solana's default 32KB heap, so clients should request the full 256KB
 (`ComputeBudgetInstruction::request_heap_frame(262_144)`, a few CU; the
 program's allocator is sized for it). A caller that doesn't can always make
 progress with `count = 1`: one level's calls fit in 32KB.
-
-**Wrapped SOL can't be the base.** Its mint reports a supply of 0 and has no
-mint authority (wrapping doesn't mint), so `Sweep` would count nothing as
-circulating and pay out every floor bid while holders could still sell into
-them. `CreateLock`, `Fund` and `Sweep` refuse it (error 21). As the quote it
-is fine: only the base mint's supply is read.
 
 **First placement.** `PlaceLevels` is permissionless, but the *first* one
 (which opens the book) is reserved for the creator for 150 slots (~30s at 200ms

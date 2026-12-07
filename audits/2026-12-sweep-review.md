@@ -18,7 +18,7 @@ matching code.
 
 | ID | Title | Severity | Status |
 |---|---|---|---|
-| L-01 | `Sweep` pays out the whole floor when the base mint is wrapped SOL | **High** | Fixed in this change |
+| L-01 | `Sweep` pays out the whole floor when the base mint is wrapped SOL | **High** | Fixed in this change (mitigation revised) |
 | L-02 | A resting global order blocks `PlaceLevels` and strands a funded lock | **Medium** | Fixed independently in `9dd514f` |
 | I-01 | Sweep test helper could replay a cached transaction | Informational (tests only) | Fixed in this change |
 
@@ -164,16 +164,23 @@ fee wallet while the buyer still held all the SOL.
 
 ### Mitigation
 
-A wrapped SOL mint is refused as a lock's base mint, with a new error
-`NativeBaseMint` (21). `check_base_not_native` (`src/processor.rs:160`)
-compares the base mint with both native mint addresses and is called in:
+*Revised after review: the first version refused wrapped SOL as a base
+outright (new error 21 in `CreateLock`, `Fund` and `Sweep`). That blocked
+legitimate SOL-base locks (for example a SOL/USDC ladder with a USDC floor)
+when only `Sweep` is unsound for them.*
 
-- `CreateLock` (`src/processor.rs:883`), on the base mint read from the
-  market, so no new lock of this kind can be created;
-- `Fund` (`src/processor.rs:1014`), so a lock created before the fix cannot
-  be funded;
-- `Sweep` (`src/processor.rs:1444`), so a lock funded before the fix can
-  never be swept.
+Both native mints are treated as having a live mint authority
+(`is_native_mint`, `src/processor.rs`):
+
+- `Sweep` refuses a native base with the existing error `MintAuthorityLive`
+  (19), checked at sweep time, so it also covers any lock funded before the
+  upgrade;
+- `Fund` records `MINT_AUTHORITY_LIVE` in the lock's base `flags`, so readers
+  don't treat "share of supply locked" as meaningful. A SOL quote is not
+  flagged: only the base's supply is ever read.
+
+`CreateLock`, `Fund`, `PlaceLevels` and trading are unchanged for SOL-base
+locks. No new error code.
 
 ### Why this solves it
 
@@ -187,23 +194,19 @@ two native mints are the only mints for which the token program does not
 maintain that equality, and they are fixed, well-known addresses, so
 comparing against them removes the whole class rather than one instance.
 
-The alternative of teaching `Sweep` a "true" SOL supply was rejected: there
-is no on-chain figure for it, and all SOL is in effect circulating, so no bid
-on a SOL-base lock could ever be shown to be surplus anyway. Refusing is the
-same outcome with less code.
-
-Checking in `Sweep` as well as at creation matters because the program is
-already deployed: a lock funded before the upgrade would otherwise stay
-sweepable.
+There is no on-chain figure for a "true" SOL supply, and anyone can wrap
+more, so SOL behaves like a mint whose authority is live: no bid on a
+SOL-base lock can ever be shown to be surplus. Treating it as exactly that
+reuses the existing rule instead of adding a new one.
 
 ### Residual notes
 
-- A SOL-base lock funded before the fix keeps working as a lock, but its
-  surplus can never be swept. That is the conservative side to fail on.
-- The `Sweep` refusal for such a pre-existing lock is not covered by a test,
-  because the fixed program can no longer create one. It is the same
-  three-line check that the `CreateLock` test exercises.
-- Regression test: `wrapped_sol_base_is_refused` in `tests/lock.rs`.
+- A SOL-base lock works as a lock but its surplus can never be swept. That
+  is the conservative side to fail on.
+- Regression test: `wrapped_sol_base_locks_but_never_sweeps` in
+  `tests/lock.rs` funds, seals and trades a SOL-base lock, checks the flag,
+  and checks `Sweep` is refused after a buy. Without the check the same
+  sweep succeeds (the drain).
 
 ---
 

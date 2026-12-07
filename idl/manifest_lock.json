@@ -445,11 +445,6 @@
       "code": 20,
       "name": "InvalidGlobalAccounts",
       "msg": "Trailing accounts must be one group of Manifest global accounts per side of the market"
-    },
-    {
-      "code": 21,
-      "name": "NativeBaseMint",
-      "msg": "Wrapped SOL cannot be a lock's base mint"
     }
   ],
   "types": [
