@@ -11,6 +11,12 @@ use static_assertions::const_assert_eq;
 pub const LOCK_DISCRIMINANT: u64 = 6200244660972238220;
 pub const LOCK_VERSION: u8 = 1;
 
+/// Manifest's fee wallet: receives half of every `Sweep` (the creator gets
+/// the other half). Also holds Launchbook's 1% launch share, which counts as
+/// circulating supply, so it can always be sold into the lock's bids.
+pub const FEE_WALLET: Pubkey =
+    solana_program::pubkey!("LBKQ5db8PtZD9SiMqa5khZTCUo6fUKXtTtV7TCCuWiv");
+
 /// Most levels one lock can hold. A market can carry several locks.
 pub const MAX_LEVELS: u16 = 128;
 
@@ -35,9 +41,24 @@ pub mod status {
 
 /// Bits of `LockHeader::flags`, recorded at funding so readers can judge how
 /// meaningful "share of supply locked" is.
+/// `flags` describes the base mint, `quote_flags` the quote mint.
 pub mod flags {
     pub const MINT_AUTHORITY_LIVE: u8 = 1 << 0;
     pub const FREEZE_AUTHORITY_LIVE: u8 = 1 << 1;
+    /// The mint is a Token-2022 mint.
+    pub const TOKEN_2022: u8 = 1 << 2;
+    /// Token-2022 transfer fee: amounts locked are net of it, and every
+    /// trade pays it.
+    pub const TRANSFER_FEE: u8 = 1 << 3;
+    /// Token-2022 pausable: its authority can halt transfers (and so trading).
+    pub const PAUSABLE: u8 = 1 << 4;
+    /// Token-2022 permanent delegate (quote only; refused on the base): the
+    /// delegate could move quote out of the market, floor included.
+    pub const PERMANENT_DELEGATE: u8 = 1 << 5;
+    /// Token-2022 transfer hook extension with a live authority but no hook
+    /// program yet. The authority can set one at any time; Manifest's
+    /// transfers carry no hook accounts, so trading would halt (like a pause).
+    pub const HOOK_AUTHORITY_LIVE: u8 = 1 << 6;
 }
 
 #[repr(C)]
@@ -48,8 +69,11 @@ pub struct LockHeader {
     pub status: u8,
     pub bump: u8,
     pub vault_bump: u8,
+    /// `flags::*` for the base mint, recorded at funding.
     pub flags: u8,
-    pub _padding0: [u8; 3],
+    /// `flags::*` for the quote mint, recorded at funding.
+    pub quote_flags: u8,
+    pub _padding0: [u8; 2],
     /// Reverse spread for every level, 1/100_000 units.
     pub spread: u32,
     pub num_levels: u16,
@@ -61,7 +85,9 @@ pub struct LockHeader {
     pub market: Pubkey,
     pub creator: Pubkey,
     /// The Manifest trader: PDA ["vault", lock]. Only this program can sign
-    /// for it, and it never signs a cancel or a withdrawal.
+    /// for it, and it cancels and withdraws only in `Sweep`: surplus bids
+    /// no circulating supply could reach, quote only, paid to the creator and
+    /// `FEE_WALLET`.
     pub vault: Pubkey,
     pub base_mint: Pubkey,
     pub quote_mint: Pubkey,

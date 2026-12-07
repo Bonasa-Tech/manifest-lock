@@ -16,6 +16,12 @@ cpi = ["no-entrypoint"]
 default = []
 test-sbf = []
 
+# Same compiler as Manifest (its workspace.metadata.solana): one toolchain to
+# trust, and verifiable builds can reuse Manifest's pinned image. cargo-build-sbf
+# and cargo-test-sbf read this, so --tools-version is only a belt-and-braces.
+[package.metadata.solana]
+tools-version = "v1.57"
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }
 
@@ -24,6 +30,8 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"
 # program never changes underneath a review. Bump deliberately.
 manifest-dex = { git = "https://github.com/Bonasa-Tech/manifest", rev = "07398e36904f222f971726c8c9e9b565d4c340c7", features = ["no-entrypoint"] }
 spl-token = { version = "9.0.0", features = ["no-entrypoint"] }
+spl-token-2022-interface = "3.1.1"
+hypertree = { git = "https://github.com/Bonasa-Tech/manifest", rev = "07398e36904f222f971726c8c9e9b565d4c340c7" }
 solana-program = "=4.0.0"
 solana-system-interface = { version = "=3.2.0", features = ["bincode"] }
 borsh = "=0.10"

@@ -1,0 +1,855 @@
+{
+  "address": "mLCzffjGP4UsUKEhfHND16dZUdJLwZv3LWAR55SwU6D",
+  "metadata": {
+    "name": "manifest_lock",
+    "version": "0.1.0",
+    "spec": "0.1.0",
+    "description": "Permanently locked liquidity on Manifest. Native program (not Anchor), but its account and event discriminators follow Anchor's convention, so Anchor 0.30+ coders can decode it. Instruction discriminators are a single tag byte."
+  },
+  "instructions": [
+    {
+      "name": "create_lock",
+      "discriminator": [
+        0
+      ],
+      "accounts": [
+        {
+          "name": "creator",
+          "docs": [
+            "Pays rent"
+          ],
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "lock",
+          "docs": [
+            "PDA [\"lock\", market, creator, lock_id u64 LE]"
+          ],
+          "writable": true
+        },
+        {
+          "name": "vault",
+          "docs": [
+            "PDA [\"vault\", lock]; the Manifest trader"
+          ]
+        },
+        {
+          "name": "market"
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "lock_id",
+          "type": "u64"
+        },
+        {
+          "name": "spread",
+          "docs": [
+            "Reverse spread, 1/100_000 units (1% = 1000)"
+          ],
+          "type": "u32"
+        },
+        {
+          "name": "num_levels",
+          "type": "u16"
+        },
+        {
+          "name": "levels",
+          "type": {
+            "vec": {
+              "defined": {
+                "name": "LevelParams"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "write_levels",
+      "discriminator": [
+        1
+      ],
+      "accounts": [
+        {
+          "name": "creator",
+          "signer": true
+        },
+        {
+          "name": "lock",
+          "writable": true
+        }
+      ],
+      "args": [
+        {
+          "name": "start",
+          "type": "u16"
+        },
+        {
+          "name": "levels",
+          "type": {
+            "vec": {
+              "defined": {
+                "name": "LevelParams"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "fund",
+      "discriminator": [
+        2
+      ],
+      "accounts": [
+        {
+          "name": "creator",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "lock",
+          "writable": true
+        },
+        {
+          "name": "vault",
+          "writable": true
+        },
+        {
+          "name": "market",
+          "writable": true
+        },
+        {
+          "name": "base_mint"
+        },
+        {
+          "name": "quote_mint"
+        },
+        {
+          "name": "vault_base_token",
+          "writable": true
+        },
+        {
+          "name": "vault_quote_token",
+          "writable": true
+        },
+        {
+          "name": "market_base_vault",
+          "writable": true
+        },
+        {
+          "name": "market_quote_vault",
+          "writable": true
+        },
+        {
+          "name": "base_token_program"
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        },
+        {
+          "name": "manifest_program",
+          "address": "MNFSTqtC93rEfYHB6hF82sKdZpUDFWkViLByLd1k1Ms"
+        },
+        {
+          "name": "quote_token_program"
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "place_levels",
+      "discriminator": [
+        3
+      ],
+      "docs": [
+        "Remaining accounts (optional): up to one group per side of the market, so levels can trade with Manifest global orders: [mint, global (PDA [\"global\", mint] of Manifest), global vault (PDA [\"global-vault\", mint]), the market's vault for that mint, the mint's token program]; global, global vault and market vault writable. Pass every side whose global exists (the quote's for asks, the base's for bids)."
+      ],
+      "accounts": [
+        {
+          "name": "lock",
+          "writable": true
+        },
+        {
+          "name": "vault",
+          "writable": true
+        },
+        {
+          "name": "market",
+          "writable": true
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        },
+        {
+          "name": "manifest_program",
+          "address": "MNFSTqtC93rEfYHB6hF82sKdZpUDFWkViLByLd1k1Ms"
+        },
+        {
+          "name": "payer",
+          "docs": [
+            "Covers Manifest's reverse-order fee; anyone after the creator's 150-slot window"
+          ],
+          "writable": true,
+          "signer": true
+        }
+      ],
+      "args": [
+        {
+          "name": "count",
+          "type": "u8"
+        }
+      ]
+    },
+    {
+      "name": "sweep",
+      "discriminator": [
+        4
+      ],
+      "accounts": [
+        {
+          "name": "lock"
+        },
+        {
+          "name": "vault",
+          "writable": true
+        },
+        {
+          "name": "market",
+          "writable": true
+        },
+        {
+          "name": "base_mint"
+        },
+        {
+          "name": "quote_mint"
+        },
+        {
+          "name": "vault_quote_token",
+          "writable": true
+        },
+        {
+          "name": "market_quote_vault",
+          "writable": true
+        },
+        {
+          "name": "creator_quote_token",
+          "writable": true
+        },
+        {
+          "name": "fee_wallet_quote_token",
+          "writable": true
+        },
+        {
+          "name": "quote_token_program"
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        },
+        {
+          "name": "manifest_program",
+          "address": "MNFSTqtC93rEfYHB6hF82sKdZpUDFWkViLByLd1k1Ms"
+        },
+        {
+          "name": "caller",
+          "docs": [
+            "The lock's creator or the fee wallet LBKQ5db8PtZD9SiMqa5khZTCUo6fUKXtTtV7TCCuWiv"
+          ],
+          "writable": true,
+          "signer": true
+        }
+      ],
+      "args": []
+    }
+  ],
+  "accounts": [
+    {
+      "name": "LockState",
+      "discriminator": [
+        140,
+        53,
+        195,
+        57,
+        171,
+        177,
+        11,
+        86
+      ]
+    }
+  ],
+  "events": [
+    {
+      "name": "LockCreated",
+      "discriminator": [
+        244,
+        216,
+        59,
+        77,
+        83,
+        47,
+        61,
+        196
+      ]
+    },
+    {
+      "name": "LockFunded",
+      "discriminator": [
+        203,
+        142,
+        117,
+        101,
+        170,
+        64,
+        161,
+        123
+      ]
+    },
+    {
+      "name": "LevelsPlaced",
+      "discriminator": [
+        12,
+        151,
+        138,
+        211,
+        243,
+        28,
+        229,
+        197
+      ]
+    },
+    {
+      "name": "Swept",
+      "discriminator": [
+        254,
+        138,
+        9,
+        198,
+        192,
+        61,
+        165,
+        135
+      ]
+    }
+  ],
+  "errors": [
+    {
+      "code": 0,
+      "name": "InvalidSpread",
+      "msg": "Spread outside 0.1%-10%"
+    },
+    {
+      "code": 1,
+      "name": "InvalidLevelCount",
+      "msg": "Invalid level count"
+    },
+    {
+      "code": 2,
+      "name": "InvalidLevel",
+      "msg": "Invalid level"
+    },
+    {
+      "code": 3,
+      "name": "CrossedLadder",
+      "msg": "A bid is priced at or above an ask"
+    },
+    {
+      "code": 4,
+      "name": "InvalidStatus",
+      "msg": "Wrong lock status for this instruction"
+    },
+    {
+      "code": 5,
+      "name": "InvalidWriteRange",
+      "msg": "Invalid level write range"
+    },
+    {
+      "code": 6,
+      "name": "NotCreator",
+      "msg": "Signer is not the lock's creator"
+    },
+    {
+      "code": 7,
+      "name": "InvalidMarket",
+      "msg": "Invalid market"
+    },
+    {
+      "code": 8,
+      "name": "InvalidMint",
+      "msg": "Invalid mint"
+    },
+    {
+      "code": 9,
+      "name": "InvalidTokenAccount",
+      "msg": "Invalid token account"
+    },
+    {
+      "code": 10,
+      "name": "Underfunded",
+      "msg": "The vault can't pay for the ladder"
+    },
+    {
+      "code": 11,
+      "name": "InvalidCount",
+      "msg": "Invalid count"
+    },
+    {
+      "code": 12,
+      "name": "InvalidLockAccount",
+      "msg": "Invalid lock account"
+    },
+    {
+      "code": 13,
+      "name": "InvalidVault",
+      "msg": "Invalid vault"
+    },
+    {
+      "code": 14,
+      "name": "NumericalOverflow",
+      "msg": "Numerical overflow"
+    },
+    {
+      "code": 15,
+      "name": "MintExtensionNotAllowed",
+      "msg": "A Token-2022 extension that would break the lock or the market"
+    },
+    {
+      "code": 16,
+      "name": "NothingToSweep",
+      "msg": "No excess bids and no idle quote"
+    },
+    {
+      "code": 17,
+      "name": "InvalidRecipient",
+      "msg": "Payout account isn't the creator's or fee wallet's quote account"
+    },
+    {
+      "code": 18,
+      "name": "NotSweeper",
+      "msg": "Only the lock's creator or the fee wallet may sweep"
+    },
+    {
+      "code": 19,
+      "name": "MintAuthorityLive",
+      "msg": "Sweep refused while the base mint can still mint"
+    },
+    {
+      "code": 20,
+      "name": "InvalidGlobalAccounts",
+      "msg": "Trailing accounts must be one group of Manifest global accounts per side of the market"
+    }
+  ],
+  "types": [
+    {
+      "name": "LevelParams",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "base_atoms",
+            "type": "u64"
+          },
+          {
+            "name": "price_mantissa",
+            "type": "u32"
+          },
+          {
+            "name": "price_exponent",
+            "type": "i8"
+          },
+          {
+            "name": "is_bid",
+            "type": "bool"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Level",
+      "docs": [
+        "16 bytes. Price = mantissa x 10^exponent quote atoms per base atom."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "base_atoms",
+            "type": "u64"
+          },
+          {
+            "name": "price_mantissa",
+            "type": "u32"
+          },
+          {
+            "name": "price_exponent",
+            "type": "i8"
+          },
+          {
+            "name": "is_bid",
+            "docs": [
+              "0 = ask, 1 = bid"
+            ],
+            "type": "u8"
+          },
+          {
+            "name": "padding",
+            "type": {
+              "array": [
+                "u8",
+                2
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "LockState",
+      "docs": [
+        "248-byte header (the 8-byte discriminator included), followed by num_levels x Level (16 bytes each, no length prefix). Read levels at offset 248 + 16*i."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "version",
+            "type": "u8"
+          },
+          {
+            "name": "status",
+            "docs": [
+              "0 WRITING, 1 READY, 2 LOCKED, 3 SEALED (final)"
+            ],
+            "type": "u8"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          },
+          {
+            "name": "vault_bump",
+            "type": "u8"
+          },
+          {
+            "name": "flags",
+            "docs": [
+              "Base mint. Bits, recorded at funding: 0 mint authority live, 1 freeze authority live, 2 Token-2022 mint, 3 transfer fee configured (amounts locked are net of it), 4 pausable, 5 permanent delegate (quote only; refused on the base), 6 transfer-hook authority live with no hook program yet."
+            ],
+            "type": "u8"
+          },
+          {
+            "name": "quote_flags",
+            "docs": [
+              "Quote mint. Bits, recorded at funding: 0 mint authority live, 1 freeze authority live, 2 Token-2022 mint, 3 transfer fee configured (amounts locked are net of it), 4 pausable, 5 permanent delegate (quote only; refused on the base), 6 transfer-hook authority live with no hook program yet."
+            ],
+            "type": "u8"
+          },
+          {
+            "name": "padding0",
+            "type": {
+              "array": [
+                "u8",
+                2
+              ]
+            }
+          },
+          {
+            "name": "spread",
+            "docs": [
+              "1/100_000 units"
+            ],
+            "type": "u32"
+          },
+          {
+            "name": "num_levels",
+            "type": "u16"
+          },
+          {
+            "name": "levels_written",
+            "type": "u16"
+          },
+          {
+            "name": "levels_placed",
+            "type": "u16"
+          },
+          {
+            "name": "padding1",
+            "type": {
+              "array": [
+                "u8",
+                6
+              ]
+            }
+          },
+          {
+            "name": "lock_id",
+            "type": "u64"
+          },
+          {
+            "name": "market",
+            "type": "pubkey"
+          },
+          {
+            "name": "creator",
+            "type": "pubkey"
+          },
+          {
+            "name": "vault",
+            "docs": [
+              "Manifest trader; maker on every lock fill"
+            ],
+            "type": "pubkey"
+          },
+          {
+            "name": "base_mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "quote_mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "base_locked",
+            "type": "u64"
+          },
+          {
+            "name": "quote_locked",
+            "type": "u64"
+          },
+          {
+            "name": "base_supply",
+            "docs": [
+              "Base mint supply at funding; locked share = base_locked / base_supply"
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "created_slot",
+            "type": "u64"
+          },
+          {
+            "name": "funded_slot",
+            "type": "u64"
+          },
+          {
+            "name": "sealed_slot",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "LockCreated",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "lock",
+            "type": "pubkey"
+          },
+          {
+            "name": "market",
+            "type": "pubkey"
+          },
+          {
+            "name": "creator",
+            "type": "pubkey"
+          },
+          {
+            "name": "vault",
+            "type": "pubkey"
+          },
+          {
+            "name": "lock_id",
+            "type": "u64"
+          },
+          {
+            "name": "spread",
+            "type": "u32"
+          },
+          {
+            "name": "num_levels",
+            "type": "u16"
+          },
+          {
+            "name": "padding",
+            "type": {
+              "array": [
+                "u8",
+                2
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "LockFunded",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "lock",
+            "type": "pubkey"
+          },
+          {
+            "name": "market",
+            "type": "pubkey"
+          },
+          {
+            "name": "vault",
+            "type": "pubkey"
+          },
+          {
+            "name": "base_mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "quote_mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "base_locked",
+            "type": "u64"
+          },
+          {
+            "name": "quote_locked",
+            "type": "u64"
+          },
+          {
+            "name": "base_supply",
+            "type": "u64"
+          },
+          {
+            "name": "flags",
+            "docs": [
+              "Base mint. Bits, recorded at funding: 0 mint authority live, 1 freeze authority live, 2 Token-2022 mint, 3 transfer fee configured (amounts locked are net of it), 4 pausable, 5 permanent delegate (quote only; refused on the base), 6 transfer-hook authority live with no hook program yet."
+            ],
+            "type": "u8"
+          },
+          {
+            "name": "quote_flags",
+            "docs": [
+              "Quote mint. Bits, recorded at funding: 0 mint authority live, 1 freeze authority live, 2 Token-2022 mint, 3 transfer fee configured (amounts locked are net of it), 4 pausable, 5 permanent delegate (quote only; refused on the base), 6 transfer-hook authority live with no hook program yet."
+            ],
+            "type": "u8"
+          },
+          {
+            "name": "padding",
+            "type": {
+              "array": [
+                "u8",
+                6
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "LevelsPlaced",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "lock",
+            "type": "pubkey"
+          },
+          {
+            "name": "market",
+            "type": "pubkey"
+          },
+          {
+            "name": "vault",
+            "type": "pubkey"
+          },
+          {
+            "name": "from",
+            "type": "u16"
+          },
+          {
+            "name": "count",
+            "type": "u16"
+          },
+          {
+            "name": "levels_placed",
+            "type": "u16"
+          },
+          {
+            "name": "sealed",
+            "type": "u8"
+          },
+          {
+            "name": "padding",
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Swept",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "lock",
+            "type": "pubkey"
+          },
+          {
+            "name": "market",
+            "type": "pubkey"
+          },
+          {
+            "name": "creator",
+            "type": "pubkey"
+          },
+          {
+            "name": "circulating",
+            "type": "u64"
+          },
+          {
+            "name": "covered",
+            "type": "u64"
+          },
+          {
+            "name": "withdrawn",
+            "type": "u64"
+          },
+          {
+            "name": "to_creator",
+            "type": "u64"
+          },
+          {
+            "name": "to_fee_wallet",
+            "type": "u64"
+          },
+          {
+            "name": "bids_cancelled",
+            "type": "u16"
+          },
+          {
+            "name": "more",
+            "type": "u8"
+          },
+          {
+            "name": "padding",
+            "type": {
+              "array": [
+                "u8",
+                5
+              ]
+            }
+          }
+        ]
+      }
+    }
+  ]
+}
