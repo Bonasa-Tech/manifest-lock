@@ -13,8 +13,8 @@ stables like PYUSD can be the quote), any share of supply, up to 128 levels of a
 quote "floor"), with a reverse spread from 0.1% to 10%. A market can carry any
 number of locks.
 
-Program id: `mLCzffjGP4UsUKEhfHND16dZUdJLwZv3LWAR55SwU6D` (mainnet; upgradeable during
-review, then handed to the Manifest multisig).
+Program id: `mLCzffjGP4UsUKEhfHND16dZUdJLwZv3LWAR55SwU6D` (mainnet, upgradeable:
+see [Security](#security)).
 
 ## The guarantee
 
@@ -144,8 +144,8 @@ price, and those fills still build the floor (see above).
 
 **Residual trust:** the Manifest program's upgrade authority could change
 Manifest itself, as for every Manifest market. Until this program is
-deployed `--final`, its own upgrade authority (the Manifest multisig) could too.
-Check the program's upgrade authority on chain.
+deployed `--final`, its own upgrade authority could too. Check who holds it on
+chain (see [Security](#security)).
 
 ## Addresses
 
@@ -256,7 +256,7 @@ is_bid u8, padding×2`.
 | Path | What |
 |---|---|
 | `src/lib.rs` | entrypoint, program id, `security.txt` |
-| `src/processor.rs` | the four instructions; the guarantee is at the top |
+| `src/processor.rs` | the five instructions; the guarantee is at the top |
 | `src/instruction.rs` | instruction tags, accounts, params and Rust builders |
 | `src/state.rs` | lock account layout, seeds, constants |
 | `src/events.rs`, `src/error.rs` | events and error codes |
@@ -303,5 +303,27 @@ verifiable-build image works for both. Install v1.57 into
 `~/.cache/solana/v1.57/platform-tools` first: otherwise `cargo-build-sbf` can
 fall back to its built-in tools with only a warning.
 
-For a release, build verifiably (`solana-verify build`) so anyone can check
-the deployed bytecode matches this source.
+## Verified build
+
+Releases are built with Manifest's pinned verifiable-build image, so anyone
+can check that the deployed program matches this source:
+
+```
+solana-verify build --arch v3 --cargo-build-sbf-args="--tools-version v1.57" \
+  --base-image solanafoundation/solana-verifiable-build@sha256:12fd4c0a0790f0fc41ef74b0cdb6bccc167ba6137eb1adb749bac649481c86bd \
+  --library-name manifest_lock
+solana-verify get-executable-hash target/deploy/manifest_lock.so
+solana-verify get-program-hash mLCzffjGP4UsUKEhfHND16dZUdJLwZv3LWAR55SwU6D   # must match
+```
+
+## Security
+
+Please report vulnerabilities privately to dev@manifest.trade (also the
+contact in the program's on-chain `security.txt`), not in public issues or
+pull requests.
+
+- **Upgrade authority.** The program is upgradeable. Check who can upgrade it:
+  `solana program show mLCzffjGP4UsUKEhfHND16dZUdJLwZv3LWAR55SwU6D`.
+- **Reviews.** [`audits/2026-12-sweep-review.md`](audits/2026-12-sweep-review.md)
+  (internal, December 2026); earlier review rounds are in the closed pull
+  requests. No external audit yet.
