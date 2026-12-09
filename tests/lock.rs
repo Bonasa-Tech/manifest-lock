@@ -3149,6 +3149,199 @@ async fn bid_crossing_a_global_ask_offers_the_tokens_back() {
     );
 }
 
+/// Puts `amount` of `mint` in `who`'s balance in that mint's Manifest
+/// global (created if needed): no market seat, no orders.
+async fn global_deposit(env: &mut Env, who: &Keypair, mint: Pubkey, program: Pubkey, amount: u64) {
+    use manifest::program::{
+        create_global_instruction, global_add_trader_instruction, global_deposit_instruction,
+    };
+    use manifest::validation::get_global_address;
+    let trader = who.pubkey();
+    let payer = env.ctx.payer.pubkey();
+    send(
+        &mut env.ctx,
+        &[solana_system_interface::instruction::transfer(
+            &payer,
+            &trader,
+            1_000_000_000,
+        )],
+        &[],
+    )
+    .await
+    .unwrap();
+    let (global, _) = get_global_address(&mint);
+    if env
+        .ctx
+        .banks_client
+        .get_account(global)
+        .await
+        .unwrap()
+        .is_none()
+    {
+        send(
+            &mut env.ctx,
+            &[create_global_instruction(&mint, &payer, &program)],
+            &[],
+        )
+        .await
+        .unwrap();
+    }
+    let token = create_token_account(&mut env.ctx, &mint, &trader).await;
+    let ixs = vec![
+        mint_to_ix(&program, &mint, &token, &env.creator.pubkey(), amount),
+        global_add_trader_instruction(&global, &trader),
+        global_deposit_instruction(&mint, &trader, &token, &program, amount),
+    ];
+    let blockhash = env.ctx.banks_client.get_latest_blockhash().await.unwrap();
+    let tx =
+        Transaction::new_signed_with_payer(&ixs, Some(&trader), &[who, &env.creator], blockhash);
+    env.ctx.banks_client.process_transaction(tx).await.unwrap();
+}
+
+/// External audit, Dec 2026 (bid sized from the wrong global). A lock with
+/// two bids: the first buys 1_000_000 at 0.90 (a 900_000 quote budget), the
+/// second 20_000_000 at 0.85 (17_000_000). Below them a maker rests a global
+/// ask for 10_000_000 at 0.09, which costs exactly the first bid's budget,
+/// and withdraws its base backing; the same maker keeps 10_000_000 quote
+/// atoms in the quote global. Returns (lock, vault, first bid's budget,
+/// quote funded).
+async fn audit_global_swap_setup(env: &mut Env) -> (Pubkey, Pubkey, u64, u64) {
+    let levels = vec![
+        LevelParams {
+            base_atoms: 1_000_000,
+            price_mantissa: 90,
+            price_exponent: -2,
+            is_bid: true,
+        },
+        LevelParams {
+            base_atoms: 20_000_000,
+            price_mantissa: 85,
+            price_exponent: -2,
+            is_bid: true,
+        },
+    ];
+    let funded = quote_needed(&levels);
+    let (lock, vault, _, _) = create_and_fund(env, 1, levels).await;
+    let maker = Keypair::new();
+    rest_global_order(env, &maker, false, 10_000_000, 9, -2, false).await;
+    let (quote_mint, quote_program) = (env.quote_mint, env.quote_program);
+    global_deposit(env, &maker, quote_mint, quote_program, 10_000_000).await;
+    (lock, vault, 900_000, funded)
+}
+
+/// One `PlaceLevels` of `count` with both sides' global groups, after
+/// `mutate` has had a go at the instruction's accounts.
+async fn place_with_both_globals(
+    env: &mut Env,
+    lock: &Pubkey,
+    count: u8,
+    mutate: impl FnOnce(&mut Vec<AccountMeta>),
+) -> Result<(), BanksClientError> {
+    use manifest_lock::instruction::place_levels_instruction_with_globals;
+    let both = [
+        (env.base_mint, env.base_program),
+        (env.quote_mint, env.quote_program),
+    ];
+    let mut ix = place_levels_instruction_with_globals(
+        lock,
+        &env.market,
+        &env.creator.pubkey(),
+        count,
+        &both,
+    );
+    mutate(&mut ix.accounts);
+    send(
+        &mut env.ctx,
+        &[
+            solana_compute_budget_interface::ComputeBudgetInstruction::set_compute_unit_limit(
+                1_400_000,
+            ),
+            ix,
+        ],
+        &[&env.creator],
+    )
+    .await
+}
+
+/// Trailing account positions: 6 fixed accounts, then per group mint,
+/// global, global vault, market vault, token program.
+const BASE_GROUP: usize = 6;
+const QUOTE_GROUP: usize = 11;
+
+/// Quote atoms the vault's resting bids hold.
+fn vault_bid_quote(market: &MarketValue, vault: &Pubkey) -> u64 {
+    vault_orders(market, vault)
+        .iter()
+        .filter(|o| o.0)
+        .map(|o| {
+            o.2.checked_quote_for_base(manifest::quantities::BaseAtoms::new(o.1), true)
+                .unwrap()
+                .as_u64()
+        })
+        .sum()
+}
+
+/// The audit's attack: the base and quote globals swapped between their
+/// groups. Every account the CPI needs is still there, so only the lock's
+/// own check can catch it; nothing may change.
+#[tokio::test]
+async fn swapped_globals_cannot_oversize_a_bid() {
+    let mut env = setup().await;
+    let (lock, vault, budget, funded) = audit_global_swap_setup(&mut env).await;
+
+    let result = place_with_both_globals(&mut env, &lock, 1, |a| {
+        a.swap(BASE_GROUP + 1, QUOTE_GROUP + 1)
+    })
+    .await;
+    let market = load_market(&mut env.ctx, &env.market).await;
+    let locked = vault_bid_quote(&market, &vault);
+    let h = header(&mut env.ctx, &lock).await;
+    assert!(
+        result.is_err(),
+        "swapped globals accepted: the first bid (budget {budget}) locked {locked} quote atoms; \
+         levels placed {}",
+        h.levels_placed
+    );
+    assert_eq!(
+        custom_error(result.unwrap_err()),
+        LockError::InvalidGlobalAccounts as u32
+    );
+    assert_eq!(h.levels_placed, 0);
+    assert!(vault_orders(&market, &vault).is_empty());
+    assert_eq!(market.get_trader_balance(&vault).1.as_u64(), funded);
+}
+
+/// The same book with the right accounts: Manifest removes the unbacked ask
+/// and the first bid rests at exactly its budget, leaving the second bid's
+/// quote alone.
+#[tokio::test]
+async fn unbacked_global_ask_leaves_a_bid_at_its_budget() {
+    let mut env = setup().await;
+    let (lock, vault, budget, funded) = audit_global_swap_setup(&mut env).await;
+
+    place_with_both_globals(&mut env, &lock, 1, |_| {})
+        .await
+        .unwrap();
+    let market = load_market(&mut env.ctx, &env.market).await;
+    assert_eq!(header(&mut env.ctx, &lock).await.levels_placed, 1);
+    assert_eq!(
+        vault_orders(&market, &vault)
+            .iter()
+            .map(|o| (o.0, o.1))
+            .collect::<Vec<_>>(),
+        vec![(true, 1_000_000)]
+    );
+    assert_eq!(vault_bid_quote(&market, &vault), budget);
+    assert_eq!(
+        market.get_trader_balance(&vault).1.as_u64(),
+        funded - budget
+    );
+    assert!(
+        other_orders(&market, &vault).iter().all(|o| o.0),
+        "the unbacked ask is still on the book"
+    );
+}
+
 /// Trailing accounts must be whole groups for the market's own mints.
 #[tokio::test]
 async fn bad_global_accounts_are_refused() {
@@ -3188,6 +3381,102 @@ async fn bad_global_accounts_are_refused() {
         .await
         .unwrap_err();
     assert_eq!(custom_error(err), LockError::InvalidGlobalAccounts as u32);
+
+    // Whole groups for the right mints, but not the accounts Manifest derives
+    // for them. In the swaps every account the CPI needs is still there, so
+    // only the lock's own check can catch them.
+    type Mutation = Box<dyn FnOnce(&mut Vec<AccountMeta>)>;
+    let replace = |at: usize, key: Pubkey| -> Mutation { Box::new(move |a| a[at].pubkey = key) };
+    let swap =
+        |at: usize| -> Mutation { Box::new(move |a| a.swap(BASE_GROUP + at, QUOTE_GROUP + at)) };
+    let cases: Vec<(&str, Mutation)> = vec![
+        ("globals swapped", swap(1)),
+        ("global vaults swapped", swap(2)),
+        ("market vaults swapped", swap(3)),
+        ("base global", replace(BASE_GROUP + 1, Pubkey::new_unique())),
+        (
+            "base global vault",
+            replace(BASE_GROUP + 2, Pubkey::new_unique()),
+        ),
+        (
+            "base market vault",
+            replace(BASE_GROUP + 3, Pubkey::new_unique()),
+        ),
+        (
+            "quote global",
+            replace(QUOTE_GROUP + 1, Pubkey::new_unique()),
+        ),
+        (
+            "quote global vault",
+            replace(QUOTE_GROUP + 2, Pubkey::new_unique()),
+        ),
+        (
+            "quote market vault",
+            replace(QUOTE_GROUP + 3, Pubkey::new_unique()),
+        ),
+        ("base token program", replace(BASE_GROUP + 4, t22::ID)),
+        (
+            "quote token program",
+            replace(QUOTE_GROUP + 4, solana_system_interface::program::ID),
+        ),
+    ];
+    for (what, mutate) in cases {
+        let err = place_with_both_globals(&mut env, &lock, 4, mutate)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            custom_error(err),
+            LockError::InvalidGlobalAccounts as u32,
+            "{what}"
+        );
+    }
+    assert_eq!(header(&mut env.ctx, &lock).await.levels_placed, 0);
+}
+
+/// The right groups in every shape a client may send still work: one side
+/// or both, in either order, a global that was never created, and Token-2022
+/// mints (whose groups name Token-2022).
+#[tokio::test]
+async fn canonical_global_groups_in_any_shape_are_accepted() {
+    // A backed global ask below the bids, so the base group is what lets
+    // them trade with it; the quote global was never created.
+    for quote_first in [false, true] {
+        let mut env = setup().await;
+        let (lock, vault, _, _) = create_and_fund(&mut env, 1, bids(4, 1_000_000)).await;
+        let seller = Keypair::new();
+        rest_global_order(&mut env, &seller, false, 2_500_000, 50, -2, true).await;
+        let base = (env.base_mint, env.base_program);
+        let quote = (env.quote_mint, env.quote_program);
+        let globals = if quote_first {
+            vec![quote, base]
+        } else {
+            vec![base]
+        };
+        place_all_with(&mut env, &lock, &globals).await;
+        let market = load_market(&mut env.ctx, &env.market).await;
+        assert_eq!(market.get_trader_balance(&vault).0.as_u64(), 0);
+        assert!(
+            vault_orders(&market, &vault).iter().any(|o| !o.0),
+            "bought tokens not offered back"
+        );
+    }
+
+    // Token-2022 base and quote, neither global created.
+    let mut env = setup_with(
+        MintKind::Token2022(T22::default()),
+        MintKind::Token2022(T22::default()),
+    )
+    .await;
+    let mut levels = asks(10, SUPPLY / 100);
+    levels.extend(bids(5, 1_000_000));
+    let (lock, _, _, _) = create_and_fund(&mut env, 1, levels).await;
+    let both = [
+        (env.base_mint, env.base_program),
+        (env.quote_mint, env.quote_program),
+    ];
+    assert_eq!(env.quote_program, t22::ID);
+    place_all_with(&mut env, &lock, &both).await;
+    assert_eq!(header(&mut env.ctx, &lock).await.status, status::SEALED);
 }
 
 // ---- Wrapped SOL base ---------------------------------------------------------

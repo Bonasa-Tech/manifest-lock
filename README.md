@@ -120,7 +120,10 @@ trades like any other (and the fill is rested as above), an unbacked one is
 removed by Manifest. Clients should pass every side whose global exists
 (Manifest skips one that doesn't): the quote's for asks (SOL and USDC have
 globals), the base's for bids. A bid is sized counting only the global asks
-Manifest will actually fill (their maker's balance covers the trade).
+Manifest will actually fill (their maker's balance covers the trade). Each
+group must be exactly the accounts Manifest derives for its mint, in that
+order, or the call fails with `InvalidGlobalAccounts`: the sizing reads the
+base group's global, so it has to be the one Manifest trades against.
 Placements that trade with global orders cost more compute: up to ~300k CU
 for three bid levels, so raise the limit (or place fewer).
 
