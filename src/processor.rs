@@ -58,7 +58,10 @@ use manifest::{
         GlobalFixed, MarketFixed, OrderType, RestingOrder, ADVANCED_ORDER_FEE_LAMPORTS,
         GLOBAL_FIXED_SIZE, MARKET_FIXED_DISCRIMINANT, MARKET_FIXED_SIZE,
     },
-    validation::AccountViewExt,
+    validation::{
+        get_global_address, get_global_vault_address, get_vault_address as market_vault_address,
+        AccountViewExt,
+    },
 };
 use pinocchio::{
     account::AccountView,
@@ -522,7 +525,8 @@ fn batch_may_cross(market: &AccountView, batch: &[Level]) -> Result<bool, Progra
 /// round, and whatever was left at the cap would sit idle in the seat.
 ///
 /// Global asks count the way Manifest fills them: only if the maker's balance
-/// in the base mint's global (`base_global`) covers what the bid would take,
+/// in the base mint's global (`base_global`, the account `read_globals` has
+/// checked is the one the CPI uses) covers what the bid would take,
 /// net of what earlier asks of theirs in this walk took; otherwise Manifest
 /// removes the order and moves on, and so does this. Counting an unbacked one
 /// would size the bid past its budget (the placement would fail); skipping a
@@ -662,10 +666,21 @@ struct Globals<'a> {
 /// Accounts per side: mint, global, global vault, market vault, token program.
 const GLOBAL_GROUP_LEN: usize = 5;
 
-/// Reads `PlaceLevels`' optional trailing accounts. Only each group's mint is
-/// checked here: Manifest's `BatchUpdate` derives and verifies the rest, and
-/// the CPI fails if any account isn't the one it derives. A group whose
-/// global was never created is passed along and skipped by Manifest.
+/// Reads `PlaceLevels`' optional trailing accounts: at most one group per
+/// side, in either order, and each group exactly the accounts Manifest's
+/// `batch_update_instruction` derives for its mint (mint, global, global
+/// vault, market vault, the token program that owns the mint).
+///
+/// The CPI alone doesn't enforce that. It finds its accounts by address
+/// anywhere in what it's given, so groups holding the right accounts in the
+/// wrong places still pass it, while `bid_size_for_budget` reads the base
+/// group's global by position: with the base and quote globals swapped it
+/// would size bids from the quote global while Manifest fills them against
+/// the base one (external audit, Dec 2026). So the local reading and the
+/// CPI are made to agree here, on every account of the group.
+///
+/// A global that was never created still has its address, and passes:
+/// Manifest skips it.
 fn read_globals<'a>(
     header: &LockHeader,
     accounts: &'a [AccountView],
@@ -680,18 +695,55 @@ fn read_globals<'a>(
     };
     for group in accounts.chunks(GLOBAL_GROUP_LEN) {
         let mint: &Pubkey = group[0].pubkey();
-        let side: &mut Option<Pubkey> = if *mint == header.base_mint {
-            globals.base_global = Some(&group[1]);
-            &mut globals.base
+        let is_base: bool = if *mint == header.base_mint {
+            true
         } else if *mint == header.quote_mint {
-            &mut globals.quote
+            false
         } else {
             return Err(LockError::InvalidGlobalAccounts.into());
         };
+        let side: &Option<Pubkey> = if is_base {
+            &globals.base
+        } else {
+            &globals.quote
+        };
         require(side.is_none(), LockError::InvalidGlobalAccounts)?;
-        *side = Some(*group[4].pubkey());
+        let token_program: Pubkey = group[0].owner_pubkey();
+        require(
+            (token_program == spl_token::ID || token_program == spl_token_2022_interface::ID)
+                && *group[1].pubkey() == get_global_address(mint).0
+                && *group[2].pubkey() == get_global_vault_address(mint).0
+                && *group[3].pubkey() == market_vault_address(&header.market, mint).0
+                && *group[4].pubkey() == token_program,
+            LockError::InvalidGlobalAccounts,
+        )?;
+        if is_base {
+            globals.base = Some(token_program);
+            globals.base_global = Some(&group[1]);
+        } else {
+            globals.quote = Some(token_program);
+        }
     }
     Ok(globals)
+}
+
+/// Quote a bid placed with a budget of `amount` didn't spend, from the
+/// vault's free quote before and after the placement. A bid sized by
+/// `bid_size_for_budget` never spends more than its budget, so a debit above
+/// it (or free quote going up) means the sizing and Manifest disagreed: the
+/// excess would have come out of quote that belongs to later levels. Fail
+/// the whole placement rather than carry on.
+fn unspent_bid_budget(
+    amount: u64,
+    quote_before: u64,
+    quote_after: u64,
+) -> Result<u64, ProgramError> {
+    let debited: u64 = quote_before
+        .checked_sub(quote_after)
+        .ok_or(LockError::NumericalOverflow)?;
+    Ok(amount
+        .checked_sub(debited)
+        .ok_or(LockError::NumericalOverflow)?)
 }
 
 impl Placer<'_> {
@@ -1283,8 +1335,7 @@ pub fn process_place_levels(
                     }
                     // Budget the bid didn't spend (rounding): more bid at the
                     // same price.
-                    let debited: u64 = quote_before.saturating_sub(quote_after);
-                    let saved: u64 = amount.saturating_sub(debited);
+                    let saved: u64 = unspent_bid_budget(amount, quote_before, quote_after)?;
                     if saved > 0 {
                         queue.push((saved, mantissa, exponent, true));
                     }
@@ -1677,4 +1728,23 @@ pub fn process_sweep(program_id: &Pubkey, accounts: &[AccountView]) -> ProgramRe
         _padding: [0; 5],
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unspent_bid_budget_never_hides_an_overspend() {
+        let overflow: ProgramError = LockError::NumericalOverflow.into();
+        // Spent exactly the budget, or less (rounding comes back as more bid).
+        assert_eq!(unspent_bid_budget(100, 1_000, 900), Ok(0));
+        assert_eq!(unspent_bid_budget(100, 1_000, 950), Ok(50));
+        assert_eq!(unspent_bid_budget(100, 1_000, 1_000), Ok(100));
+        // Spent more than the budget: later levels' quote.
+        assert_eq!(unspent_bid_budget(100, 1_000, 0), Err(overflow.clone()));
+        assert_eq!(unspent_bid_budget(100, 1_000, 899), Err(overflow.clone()));
+        // Free quote went up during a bid: not something a bid does.
+        assert_eq!(unspent_bid_budget(100, 1_000, 1_001), Err(overflow));
+    }
 }
